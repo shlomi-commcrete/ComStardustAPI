@@ -47,7 +47,6 @@ import com.commcrete.stardust.stardust.model.config.CarrierType
 import com.commcrete.stardust.stardust.model.config.CurrentPreset
 import com.commcrete.stardust.stardust.model.config.PresetSwitchRequest
 import com.commcrete.stardust.stardust.model.config.PacketAirtime
-import com.commcrete.stardust.stardust.model.StardustControlByte.StardustDeliveryType
 import com.commcrete.stardust.stardust.model.StardustPackage
 import com.commcrete.stardust.usb.BittelUsbManager2
 import com.commcrete.stardust.util.FileSender.OnFileStatusChange
@@ -70,6 +69,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 import java.io.RandomAccessFile
@@ -1010,7 +1010,12 @@ object DataManager : StardustAPI, PttInterface {
 
     override fun getCarriers(): List<Carrier>? {
         checkInitialized()
-        return CarriersUtils.setLocalCarrierList()?.filter { it.deliveryType != StardustDeliveryType.RD4 }
+        return CarriersUtils.sendableCarriers()
+    }
+
+    override fun observeCarriers(): Flow<List<Carrier>> {
+        checkInitialized()
+        return CarriersUtils.sendableCarriersFlow()
     }
 
     override fun isCodecAvailable(codeType: RecorderUtils.CODE_TYPE): Boolean =

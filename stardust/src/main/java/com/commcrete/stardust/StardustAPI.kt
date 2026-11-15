@@ -25,6 +25,7 @@ import com.commcrete.stardust.util.OwnSosSender
 import com.commcrete.stardust.util.SOSUtils
 import com.commcrete.stardust.util.audio.RecorderUtils
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
@@ -238,7 +239,24 @@ interface StardustAPI {
     fun disconnectFromDevice(disconnectByForce: Boolean)
     fun logout()
     fun setCallback(stardustAPICallbacks: StardustAPICallbacks)
+    /**
+     * The active preset's RDs, RD4 left out, or null before the radio's first configuration. A
+     * plain read: safe from any thread, changes nothing, and safe to call from an observer of the
+     * RD list.
+     */
     fun getCarriers (): List<Carrier>?
+
+    /**
+     * [getCarriers] as a stream: the current list on collection, then each new one — a new
+     * configuration, a preset switch, an RD selection change, or a disconnect (empty). Empty, not
+     * silent, before the first configuration.
+     *
+     * May repeat an unchanged list, and an RD selection change arrives as a list equal to the last
+     * one (the RDs are edited in place), so never drop "equal" lists. Conflated: a burst may skip
+     * to its last list. Values arrive in the collector's context; collecting registers an observer
+     * on the main thread, removed when collection ends.
+     */
+    fun observeCarriers(): Flow<List<Carrier>>
 
     /**
      * How long [carrier] may stay silent mid-transmission or mid-reception before a TX or RX indicator

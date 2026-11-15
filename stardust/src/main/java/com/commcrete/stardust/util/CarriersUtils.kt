@@ -2,6 +2,7 @@ package com.commcrete.stardust.util
 
 
 import androidx.lifecycle.MutableLiveData
+import androidx.lifecycle.asFlow
 import com.commcrete.stardust.enums.FunctionalitySelectionState
 import com.commcrete.stardust.enums.FunctionalityType
 import com.commcrete.stardust.enums.LimitationType
@@ -16,6 +17,9 @@ import com.google.gson.Gson
 import com.google.gson.JsonElement
 import com.google.gson.JsonSerializationContext
 import com.google.gson.JsonSerializer
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
 import java.lang.reflect.Type
 import kotlin.collections.forEach
@@ -112,6 +116,26 @@ object CarriersUtils {
         }
         return carrierList.value
     }
+
+    /**
+     * What [DataManager.getCarriers] returns: [carrierList] without RD4. A read only — observers of
+     * [carrierList] call it, and a write here would re-fire them, each call, without end.
+     */
+    internal fun sendableCarriers(): List<Carrier>? = sendable(carrierList.value)
+
+    /**
+     * What [DataManager.observeCarriers] returns. Not de-duplicated: an RD selection change edits
+     * the RDs in place ([updateFunctionalityToCarrier]), so the new list equals the old one.
+     */
+    internal fun sendableCarriersFlow(): Flow<List<Carrier>> = carrierList.asFlow()
+        .map { sendable(it).orEmpty() }
+        // Before the first configuration carrierList holds no value and asFlow emits nothing; start
+        // with "no RDs" rather than leave the collector waiting.
+        .onStart { if (carrierList.value == null) emit(emptyList()) }
+
+    /** The one place RD4 is left out — [sendableCarriers] and [sendableCarriersFlow] both use it. */
+    private fun sendable(carriers: List<Carrier>?): List<Carrier>? =
+        carriers?.filter { it.deliveryType != StardustDeliveryType.RD4 }
 
     fun getRadioToSend(carrier: Carrier? = null, functionalityType: FunctionalityType): Carrier? {
 

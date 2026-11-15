@@ -33,7 +33,7 @@ object ConfigurationUtils {
     // Synchronous mirror of [currentPreset], for the same reason as [firmwareVersion]: the LiveData
     // is posted, so [setDefaults] reading it straight after [setCurrentPresetLocal] saw the previous
     // preset — null on first connect — and published an empty carrier list that stayed empty until
-    // something (a send calling getCarriers) happened to rebuild it.
+    // the next configuration.
     @Volatile
     var currentPresetNow: CurrentPreset? = null
         private set
