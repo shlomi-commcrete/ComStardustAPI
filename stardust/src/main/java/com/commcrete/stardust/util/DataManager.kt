@@ -520,23 +520,27 @@ object DataManager : StardustAPI, PttInterface {
             override fun finishSending(data: FileUtils.FileTransferData.Send) {
                 super.finishSending(data)
                 onFileStatusChange.finishSending(data)
+                fileSendObserver()?.finishSending(data)
                 fileSenders.remove(data.id)
             }
 
             override fun startSending(data: FileUtils.FileTransferData.Send) {
                 super.startSending(data)
                 onFileStatusChange.startSending(data)
+                fileSendObserver()?.startSending(data)
             }
 
             override fun stopSending(data: FileUtils.FileTransferData.Send) {
                 super.stopSending(data)
                 onFileStatusChange.stopSending(data)
+                fileSendObserver()?.stopSending(data)
                 fileSenders.remove(data.id)
             }
 
             override fun updateStep(data: FileUtils.FileTransferData.Send, percentage: Int) {
                 super.updateStep(data, percentage)
                 onFileStatusChange.updateStep(data, percentage)
+                fileSendObserver()?.updateStep(data, percentage)
             }
 
             override fun failedSending(
@@ -545,6 +549,7 @@ object DataManager : StardustAPI, PttInterface {
             ) {
                 super.failedSending(data, failure)
                 onFileStatusChange.failedSending(data, failure)
+                fileSendObserver()?.failedSending(data, failure)
                 fileSenders.remove(data.id)
             }
 
@@ -554,10 +559,14 @@ object DataManager : StardustAPI, PttInterface {
             ) {
                 super.cancelledSending(data, cancellation)
                 onFileStatusChange.cancelledSending(data, cancellation)
+                fileSendObserver()?.cancelledSending(data, cancellation)
                 fileSenders.remove(data.id)
             }
         })
     }
+
+    /** See [StardustAPICallbacks.fileSendObserver]; read per event, as the callbacks can be replaced. */
+    private fun fileSendObserver(): OnFileStatusChange? = stardustAPICallbacks?.fileSendObserver
 
     /**
      * Settles every file/image transfer that was still in flight when the radio went

@@ -388,6 +388,14 @@ interface StardustAPICallbacks {
         data: FileTransferData.Receive,
         failure: FileReceiver.FileFailure
     )
+
+    /**
+     * Sees every outgoing file/image send, app-wide: each send's events reach this observer right
+     * after the listener the send was started with, on the same thread — so anything that did not
+     * start a send (a debug test log) can still follow it. Read again on every event. Null: none.
+     */
+    val fileSendObserver: FileSender.OnFileStatusChange? get() = null
+
     @Deprecated(
         "Collect StardustAPI.connectionState() and read `state.transport` — one source instead of two.",
         ReplaceWith("")
