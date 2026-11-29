@@ -302,6 +302,9 @@ internal object StardustStorage {
     fun internalDir(name: String): File =
         File(root, name).apply { if (!exists()) mkdirs() }
 
+    /** The unified database's file, whether or not it exists yet; creates nothing. */
+    val appDatabaseFile: File get() = File(databaseDir, APP_DB_FILE)
+
     /**
      * Absolute path for the unified database, with the parent tree created.
      *
@@ -314,7 +317,7 @@ internal object StardustStorage {
         check(ensureDatabaseDirectory()) {
             "Could not create the Stardust database directory at $dir"
         }
-        val path = File(dir, APP_DB_FILE).absolutePath
+        val path = appDatabaseFile.absolutePath
 
         // Cheap guard on the one assumption this design rests on: that Room's
         // name -> Context.getDatabasePath round-trip leaves an absolute path

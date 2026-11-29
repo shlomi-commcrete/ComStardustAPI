@@ -1092,6 +1092,12 @@ object DataManager : StardustAPI, PttInterface {
         return stardustAPICallbacks
     }
 
+    /**
+     * The SDK's message database file, for a host that reports storage use (the plugin's debug
+     * test samples its size). Read-only use: Room owns it. Its `-wal` and `-shm` sit beside it.
+     */
+    val databaseFile: File get() = StardustStorage.appDatabaseFile
+
     fun getSavePTTFilesRequired(): Boolean {
         checkInitialized()
         if (savePTTFiles == null) {
