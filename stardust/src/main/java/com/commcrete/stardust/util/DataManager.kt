@@ -1018,8 +1018,6 @@ object DataManager : StardustAPI, PttInterface {
         return CarriersUtils.sendableCarriersFlow()
     }
 
-    override fun observeCarriers(): StateFlow<List<Carrier>> = CarriersUtils.carriersFlow
-
     override fun isCodecAvailable(codeType: RecorderUtils.CODE_TYPE): Boolean =
         CodecAvailability.isAvailable(codeType)
 
