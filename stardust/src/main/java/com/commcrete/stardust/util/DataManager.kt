@@ -32,7 +32,6 @@ import com.commcrete.stardust.location.PollingUtils
 import com.commcrete.stardust.room.RepositoryProvider
 import com.commcrete.stardust.room.StardustStorage
 import com.commcrete.stardust.room.new_db.AppRepository
-import com.commcrete.stardust.room.new_db.message.FileTransferCancellation
 import com.commcrete.stardust.room.new_db.message.MessageEntity
 import com.commcrete.stardust.room.new_db.message.MessageExtraData
 import com.commcrete.stardust.room.new_db.message.MessageState
@@ -516,57 +515,15 @@ object DataManager : StardustAPI, PttInterface {
         checkInitialized()
         val sender = FileSender(data)
         fileSenders.put(data.id, sender)
-        return sender.sendFile(object : OnFileStatusChange {
-            override fun finishSending(data: FileUtils.FileTransferData.Send) {
-                super.finishSending(data)
-                onFileStatusChange.finishSending(data)
-                fileSendObserver()?.finishSending(data)
-                fileSenders.remove(data.id)
-            }
-
-            override fun startSending(data: FileUtils.FileTransferData.Send) {
-                super.startSending(data)
-                onFileStatusChange.startSending(data)
-                fileSendObserver()?.startSending(data)
-            }
-
-            override fun stopSending(data: FileUtils.FileTransferData.Send) {
-                super.stopSending(data)
-                onFileStatusChange.stopSending(data)
-                fileSendObserver()?.stopSending(data)
-                fileSenders.remove(data.id)
-            }
-
-            override fun updateStep(data: FileUtils.FileTransferData.Send, percentage: Int) {
-                super.updateStep(data, percentage)
-                onFileStatusChange.updateStep(data, percentage)
-                fileSendObserver()?.updateStep(data, percentage)
-            }
-
-            override fun failedSending(
-                data: FileUtils.FileTransferData.Send,
-                failure: FileReceiver.FileFailure,
-            ) {
-                super.failedSending(data, failure)
-                onFileStatusChange.failedSending(data, failure)
-                fileSendObserver()?.failedSending(data, failure)
-                fileSenders.remove(data.id)
-            }
-
-            override fun cancelledSending(
-                data: FileUtils.FileTransferData.Send,
-                cancellation: FileTransferCancellation,
-            ) {
-                super.cancelledSending(data, cancellation)
-                onFileStatusChange.cancelledSending(data, cancellation)
-                fileSendObserver()?.cancelledSending(data, cancellation)
-                fileSenders.remove(data.id)
-            }
-        })
+        return sender.sendFile(
+            FileSendForwarder(
+                caller = onFileStatusChange,
+                // See StardustAPICallbacks.fileSendObserver.
+                observer = { stardustAPICallbacks?.fileSendObserver },
+                onSettled = { fileSenders.remove(it) },
+            )
+        )
     }
-
-    /** See [StardustAPICallbacks.fileSendObserver]; read per event, as the callbacks can be replaced. */
-    private fun fileSendObserver(): OnFileStatusChange? = stardustAPICallbacks?.fileSendObserver
 
     /**
      * Settles every file/image transfer that was still in flight when the radio went
