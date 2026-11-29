@@ -245,6 +245,7 @@ interface StardustAPI {
      * RD list.
      */
     fun getCarriers (): List<Carrier>?
+    fun observeCarriers(): StateFlow<List<Carrier>>
 
     /**
      * [getCarriers] as a stream: the current list on collection, then each new one — a new

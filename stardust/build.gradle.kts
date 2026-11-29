@@ -45,10 +45,10 @@ android {
         consumerProguardFiles("consumer-rules.pro")
         buildConfigField("String", "Crypt", "\"$apiKey\"")
 
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+        }
         if (enableRnnoise) {
-            ndk {
-                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
-            }
             externalNativeBuild {
                 cmake {
                     cFlags += listOf("-O3", "-ffast-math")
@@ -56,14 +56,26 @@ android {
                 }
             }
         }
+        // PigN method 4 (JPEG_JXL): off unless -PstardustJxlPrefix=<dir> (or the same key in
+        // ~/.gradle/gradle.properties) points at a per-ABI libjxl install; see src/main/cpp/CMakeLists.txt.
+        val jxlPrefix = providers.gradleProperty("stardustJxlPrefix").orNull
+        // PigN finds libjxl through pkg-config. Optional: when unset, the one on PATH is used.
+        val pkgConfig = providers.gradleProperty("stardustPkgConfig").orNull
+        if (!jxlPrefix.isNullOrBlank()) {
+            externalNativeBuild {
+                cmake {
+                    // c++_static: libjxl is C++, and the plugin has no shared libc++ to rely on.
+                    arguments += listOf("-DSTARDUST_JXL_PREFIX=$jxlPrefix", "-DANDROID_STL=c++_static")
+                    if (!pkgConfig.isNullOrBlank()) arguments += "-DPKG_CONFIG_EXECUTABLE=$pkgConfig"
+                }
+            }
+        }
     }
 
-    if (enableRnnoise) {
-        externalNativeBuild {
-            cmake {
-                path = file("src/main/cpp/CMakeLists.txt")
-                version = "3.22.1"
-            }
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
         }
     }
 
@@ -79,6 +91,10 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
     }
 
 }

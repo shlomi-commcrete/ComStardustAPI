@@ -490,6 +490,14 @@ object FileUtils {
     }
 
 
+    enum class FileTransferVersion { V1, V2 }
+
+    /** Compression applied to V2 file data. Carried in the category byte on the wire. */
+    enum class FileEncoding(val wireBits: Int) {
+        GZIP(0),
+        PIGN(1),
+    }
+
     enum class FileType(val bitCode : Int) {
         File(0),
         Image(1),
@@ -590,6 +598,14 @@ object FileUtils {
              * host constructing a send leaves it at the default.
              */
             val messageId: Long? = null,
+            /** Wire protocol. Defaults to V1 so all existing callers are unaffected. */
+            val version: FileTransferVersion = FileTransferVersion.V1,
+            /**
+             * V2 only: attempt PigN compression before splitting into packets. PigN picks the best
+             * method for the file type and falls back to gzip if it doesn't help (raw for IMAGE
+             * transfers, which are never gzipped). Applies to images too. Ignored for V1.
+             */
+            val usePign: Boolean = false,
         ) : FileTransferData(
             id = id,
             chatId = chatId,
