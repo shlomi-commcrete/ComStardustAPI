@@ -31,6 +31,11 @@ internal class FileSendForwarder(
         onSettled(data.id)
     }
 
+    override fun messageSaved(data: FileUtils.FileTransferData.Send) {
+        caller.messageSaved(data)
+        observer()?.messageSaved(data)
+    }
+
     override fun updateStep(data: FileUtils.FileTransferData.Send, percentage: Int) {
         caller.updateStep(data, percentage)
         observer()?.updateStep(data, percentage)
