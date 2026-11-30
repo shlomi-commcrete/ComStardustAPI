@@ -3,4 +3,5 @@ jdk:
 # No native setup here: libpign_jni.so (PigN, with method 4 JPEG_JXL) comes prebuilt from
 # stardust/prebuilt/pign-native.zip, which stardust/scripts/package_pign_native.sh rebuilds after every
 # PigN update. Building libjxl for three ABIs on every release was slow and fragile, and JitPack cannot
-# clone the private PigN submodule.
+# clone the private PigN repo — which is why PigN is no longer a submodule: with it, JitPack never started
+# a build at all (0.0.324, 0.0.325).

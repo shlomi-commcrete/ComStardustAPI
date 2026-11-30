@@ -1,2 +1,7 @@
 # Per-machine Android SDK path, written by Android Studio; never shared.
 local.properties
+
+# PigN: a separate, private repo checked out here by hand — not a submodule, because JitPack cannot clone
+# it and then never starts a build. Only needed to rebuild stardust/prebuilt/pign-native.zip; see
+# stardust/scripts/package_pign_native.sh.
+/stardust/libs/PigN/

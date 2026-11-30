@@ -6,10 +6,18 @@
 #  with PigN method 4 (JPEG_JXL) — which normal builds, JitPack included,
 #  unpack instead of compiling PigN (see ../build.gradle.kts, unpackPignNative).
 #
-#  Run it after every PigN update, then commit the zip:
+#  PigN is a plain, git-ignored checkout at stardust/libs/PigN — not a
+#  submodule, because JitPack cannot clone the private repo and then never
+#  starts a build. Once per machine:
+#      git clone git@github.com:commcrete-ltd/PigN.git stardust/libs/PigN
+#
+#  Nothing runs it automatically: run it when you want a PigN change to ship,
+#  then commit the zip. (Until then the build uses the committed zip and only
+#  warns that libs/PigN is at a different commit.)
 #      git -C stardust/libs/PigN pull            # or check out the PigN commit you want
 #      bash stardust/scripts/package_pign_native.sh
-#      git add stardust/libs/PigN stardust/prebuilt/pign-native.zip
+#      git add stardust/prebuilt/pign-native.zip
+#  The PigN commit the zip came from is recorded inside it, in PIGN_NATIVE.txt.
 #
 #  Steps: build libjxl per ABI (build_libjxl_android.sh; skipped once built),
 #  build the stardust module from source with it, check every ABI's
@@ -36,7 +44,7 @@ NDK_VERSION="${JXL_NDK_VERSION:-25.1.8937393}"
 
 [ -n "$SDK" ] || { echo "ANDROID_HOME (or ANDROID_SDK_ROOT) is not set" >&2; exit 1; }
 [ -f "$PIGN/CMakeLists.txt" ] || {
-    echo "PigN sources missing at $PIGN — run: git submodule update --init stardust/libs/PigN" >&2; exit 1; }
+    echo "PigN sources missing at $PIGN — run: git clone git@github.com:commcrete-ltd/PigN.git $PIGN" >&2; exit 1; }
 
 # ── 1. libjxl ─────────────────────────────────────────────────────────────────
 log="$(mktemp)"; trap 'rm -f "$log"' EXIT
@@ -92,4 +100,4 @@ rm -f "$ZIP"
 echo
 cat "$stage/PIGN_NATIVE.txt"
 echo
-echo "Wrote $ZIP — commit it together with the PigN submodule pointer."
+echo "Wrote $ZIP — commit it."

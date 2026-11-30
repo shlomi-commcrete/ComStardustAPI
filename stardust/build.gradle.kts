@@ -23,7 +23,7 @@ val enableRnnoise = rnnoiseHeader.exists()
 
 // ─── PigN native library: prebuilt zip, or from source ───────────────────────
 // libpign_jni.so needs libjxl for method 4 (JPEG_JXL), and libjxl must be built for every ABI first —
-// too slow and fragile for JitPack, which also cannot clone the private PigN submodule. So normal builds
+// too slow and fragile for JitPack, which also cannot clone the private PigN repo. So normal builds
 // (JitPack included) take libpign_jni.so from prebuilt/pign-native.zip, which
 // scripts/package_pign_native.sh rebuilds after every PigN update. Setting stardustJxlPrefix builds PigN
 // from source instead; that is how the script makes the zip.
@@ -32,8 +32,9 @@ val pignFromSource = !jxlPrefix.isNullOrBlank()
 val pignPrebuiltZip = file("prebuilt/pign-native.zip")
 
 /**
- * Unpacks <abi>/libpign_jni.so from the prebuilt zip into a jniLibs directory — after checking the zip was
- * built from the PigN commit that is checked out, when there is a checkout.
+ * Unpacks <abi>/libpign_jni.so from the prebuilt zip into a jniLibs directory. When a PigN checkout is at a
+ * different commit than the zip was built from, it warns and carries on: the zip is rebuilt only when someone
+ * runs scripts/package_pign_native.sh, on purpose.
  */
 abstract class UnpackPignNative : DefaultTask() {
     // A missing zip fails here, naming the path: a release without libpign_jni.so would build fine and
@@ -55,9 +56,9 @@ abstract class UnpackPignNative : DefaultTask() {
                 Regex("""^pign:.*\(([0-9a-f]{40})\)\s*$""", RegexOption.MULTILINE).find(it)?.groupValues?.get(1)
             }
             if (built != checkout) {
-                throw GradleException(
-                    "prebuilt/pign-native.zip was built from PigN ${built ?: "<unknown>"}, but libs/PigN is at " +
-                        "$checkout. Run: bash stardust/scripts/package_pign_native.sh"
+                logger.warn(
+                    "w: prebuilt/pign-native.zip was built from PigN ${built ?: "<unknown>"}, but libs/PigN is at " +
+                        "$checkout; building with the zip. To ship this PigN: bash stardust/scripts/package_pign_native.sh"
                 )
             }
         }
@@ -71,8 +72,8 @@ abstract class UnpackPignNative : DefaultTask() {
 val unpackPignNative = tasks.register<UnpackPignNative>("unpackPignNative") {
     zip.set(pignPrebuiltZip)
     val pignDir = file("libs/PigN")
-    // Only a real checkout: an uninitialised submodule is an empty directory, and `git -C` there would
-    // answer with this repository's HEAD instead.
+    // Only a real checkout (PigN is a hand-made, git-ignored checkout, absent on JitPack): an empty or
+    // partial directory there would make `git -C` answer with this repository's HEAD instead.
     if (File(pignDir, "CMakeLists.txt").exists()) {
         pignCheckoutCommit.set(
             providers.exec {
