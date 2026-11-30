@@ -69,7 +69,8 @@ CMAKE_DIR="$SDK/cmake/$CMAKE_VERSION/bin"
 [ -d "$CMAKE_DIR" ] || sdk_install "cmake;$CMAKE_VERSION" || true
 if [ -d "$CMAKE_DIR" ]; then
     CMAKE="$CMAKE_DIR/cmake"
-    NINJA="$(ls "$CMAKE_DIR"/ninja "$CMAKE_DIR"/ninja.exe 2>/dev/null | head -n1)"
+    # || true: only one of the two exists, so ls exits 1, and with pipefail that would end the script silently.
+    NINJA="$(ls "$CMAKE_DIR"/ninja "$CMAKE_DIR"/ninja.exe 2>/dev/null | head -n1 || true)"
 else
     CMAKE="$(command -v cmake)"
     NINJA="$(command -v ninja)"

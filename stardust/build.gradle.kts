@@ -21,6 +21,68 @@ val apiKey = apiKeyProvider.orElse("").get()
 val rnnoiseHeader = file("src/main/cpp/rnnoise/include/rnnoise.h")
 val enableRnnoise = rnnoiseHeader.exists()
 
+// ─── PigN native library: prebuilt zip, or from source ───────────────────────
+// libpign_jni.so needs libjxl for method 4 (JPEG_JXL), and libjxl must be built for every ABI first —
+// too slow and fragile for JitPack, which also cannot clone the private PigN submodule. So normal builds
+// (JitPack included) take libpign_jni.so from prebuilt/pign-native.zip, which
+// scripts/package_pign_native.sh rebuilds after every PigN update. Setting stardustJxlPrefix builds PigN
+// from source instead; that is how the script makes the zip.
+val jxlPrefix = providers.gradleProperty("stardustJxlPrefix").orNull
+val pignFromSource = !jxlPrefix.isNullOrBlank()
+val pignPrebuiltZip = file("prebuilt/pign-native.zip")
+
+/**
+ * Unpacks <abi>/libpign_jni.so from the prebuilt zip into a jniLibs directory — after checking the zip was
+ * built from the PigN commit that is checked out, when there is a checkout.
+ */
+abstract class UnpackPignNative : DefaultTask() {
+    // A missing zip fails here, naming the path: a release without libpign_jni.so would build fine and
+    // then fail every file transfer at runtime with UnsatisfiedLinkError.
+    @get:InputFile abstract val zip: RegularFileProperty
+    /** HEAD of the libs/PigN checkout; absent when PigN is not checked out (JitPack), and then unchecked. */
+    @get:Input @get:Optional abstract val pignCheckoutCommit: Property<String>
+    @get:OutputDirectory abstract val outputDir: DirectoryProperty
+    @get:javax.inject.Inject abstract val fs: FileSystemOperations
+    @get:javax.inject.Inject abstract val archives: ArchiveOperations
+
+    @TaskAction
+    fun unpack() {
+        val checkout = pignCheckoutCommit.orNull
+        if (checkout != null) {
+            // Must agree with the "pign:" line package_pign_native.sh writes into PIGN_NATIVE.txt.
+            val manifest = archives.zipTree(zip).matching { include("PIGN_NATIVE.txt") }.singleOrNull()?.readText()
+            val built = manifest?.let {
+                Regex("""^pign:.*\(([0-9a-f]{40})\)\s*$""", RegexOption.MULTILINE).find(it)?.groupValues?.get(1)
+            }
+            if (built != checkout) {
+                throw GradleException(
+                    "prebuilt/pign-native.zip was built from PigN ${built ?: "<unknown>"}, but libs/PigN is at " +
+                        "$checkout. Run: bash stardust/scripts/package_pign_native.sh"
+                )
+            }
+        }
+        fs.sync {
+            from(archives.zipTree(zip)) { include("*/libpign_jni.so") }
+            into(outputDir)
+        }
+    }
+}
+
+val unpackPignNative = tasks.register<UnpackPignNative>("unpackPignNative") {
+    zip.set(pignPrebuiltZip)
+    val pignDir = file("libs/PigN")
+    // Only a real checkout: an uninitialised submodule is an empty directory, and `git -C` there would
+    // answer with this repository's HEAD instead.
+    if (File(pignDir, "CMakeLists.txt").exists()) {
+        pignCheckoutCommit.set(
+            providers.exec {
+                commandLine("git", "-C", pignDir.path, "rev-parse", "HEAD")
+                isIgnoreExitValue = true
+            }.standardOutput.asText.map { out -> out.trim().takeIf { it.matches(Regex("[0-9a-f]{40}")) } }
+        )
+    }
+}
+
 // ─── Room schema export ──────────────────────────────────────────────────────
 // AppDatabase has no destructive-migration fallback, so every schema change
 // needs a real Migration. Exported schemas are what those migrations get
@@ -56,17 +118,24 @@ android {
                 }
             }
         }
-        // PigN method 4 (JPEG_JXL): off unless -PstardustJxlPrefix=<dir> (or the same key in
-        // ~/.gradle/gradle.properties) points at a per-ABI libjxl install; see src/main/cpp/CMakeLists.txt.
-        val jxlPrefix = providers.gradleProperty("stardustJxlPrefix").orNull
+        // PigN from source, with method 4 (JPEG_JXL): only when -PstardustJxlPrefix=<dir> (or the same key
+        // in ~/.gradle/gradle.properties) points at a per-ABI libjxl install; see src/main/cpp/CMakeLists.txt.
+        // Otherwise libpign_jni.so comes from prebuilt/pign-native.zip (see unpackPignNative above).
         // PigN finds libjxl through pkg-config. Optional: when unset, the one on PATH is used.
         val pkgConfig = providers.gradleProperty("stardustPkgConfig").orNull
-        if (!jxlPrefix.isNullOrBlank()) {
+        if (pignFromSource) {
             externalNativeBuild {
                 cmake {
                     // c++_static: libjxl is C++, and the plugin has no shared libc++ to rely on.
                     arguments += listOf("-DSTARDUST_JXL_PREFIX=$jxlPrefix", "-DANDROID_STL=c++_static")
                     if (!pkgConfig.isNullOrBlank()) arguments += "-DPKG_CONFIG_EXECUTABLE=$pkgConfig"
+                }
+            }
+        } else {
+            externalNativeBuild {
+                cmake {
+                    // CMake must not build its own libpign_jni.so too: two copies fail the jniLibs merge.
+                    arguments += "-DSTARDUST_PIGN_PREBUILT=ON"
                 }
             }
         }
@@ -97,6 +166,15 @@ android {
         jvmTarget = "17"
     }
 
+}
+
+if (!pignFromSource) {
+    androidComponents {
+        onVariants { variant ->
+            // Wired through the variant API so every task that reads jniLibs depends on the unpack.
+            variant.sources.jniLibs?.addGeneratedSourceDirectory(unpackPignNative, UnpackPignNative::outputDir)
+        }
+    }
 }
 
 dependencies {
