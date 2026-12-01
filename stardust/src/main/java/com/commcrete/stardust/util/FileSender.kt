@@ -1010,7 +1010,7 @@ class FileSender(data: FileUtils.FileTransferData.Send) {
         // Images with encoding 0 mean "raw", never gzip — a receiver that predates PigN-for-images
         // reads encoding 0 on an IMAGE as raw bytes. So every image fallback below stays raw.
         val isImage = data.fileType == FileType.Image
-        return if (data.usePign) {
+        return if (data.usePign || isImage) {
             try {
                 val packed = PigN.compress(raw, ext.ifEmpty { null })
                 val dataWithMethod = ByteArray(packed.data.size + 1)
@@ -1021,8 +1021,6 @@ class FileSender(data: FileUtils.FileTransferData.Send) {
                 StardustLog.w(LogType.FILES, LOG_TAG, "PigN failed, falling back to ${if (isImage) "raw" else "gzip"}: ${e.javaClass.simpleName}")
                 if (isImage) Pair(raw, 0) else Pair(gzipCompressBytes(raw), 0)
             }
-        } else if (isImage) {
-            Pair(raw, 0)
         } else {
             Pair(gzipCompressBytes(raw), 0)
         }
