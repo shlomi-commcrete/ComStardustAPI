@@ -1174,15 +1174,19 @@ class FileSender(data: FileUtils.FileTransferData.Send) {
      * fires, [confirmPendingPackage] is a no-op, and the next slot proceeds normally.
      */
     private fun sendV2HeaderCopy(copyLevel: Int) {
-        val wireBase = v2HeaderWirePacket ?: return
+        val wireBase = v2HeaderWirePacket ?: return skipV2HeaderCopy()
         // The copy is the last wire packet when all RS slots have already been sent.
         val isLastWirePacket = current.toInt() >= mutablePackagesMap.size
         val radio = getRadioToSend(
             functionalityType = data.fileType.relatedFunctionalityType(),
             carrier = data.stardustAPIPackage.carrier
-        ) ?: run { packagesDropped++; return }
+        ) ?: run {
+            packagesDropped++
+            recordProgress()
+            return skipV2HeaderCopy()
+        }
         sendInterval = packetAirtimeMs(radio)
-        val (appId, _) = requireLocalSrcDst() ?: return
+        val (appId, _) = requireLocalSrcDst() ?: return skipV2HeaderCopy()
         val copyPacket = wireBase.copyOf()
         copyPacket[62] = copyLevel
         val msg = StardustPackageUtils.getStardustPackage(
@@ -1200,6 +1204,17 @@ class FileSender(data: FileUtils.FileTransferData.Send) {
         pendingPackageIndex = null
         registerTxTicket(radio)
         DataManager.getClientConnection().addMessageToQueue(msg)
+    }
+
+    /**
+     * The copy was not queued, so there is no TxEnd to wait for. Clear the ticket the same way
+     * [sendPackageV2] does for a dropped slot. If [pendingTicket] were left pointing at the
+     * previous slot's ticket, which is already claimed, the timer would see it claimed, take
+     * the step as TxEnd's and stop rescheduling, and the send would neither finish nor fail.
+     */
+    private fun skipV2HeaderCopy() {
+        pendingTicket = null
+        pendingPackageIndex = null
     }
 
     /** Returns k if n == 3^k (k ≥ 1), else 0. */
