@@ -5,6 +5,7 @@ import com.commcrete.stardust.room.StardustStorage
 import com.commcrete.stardust.room.new_db.message.MessageEntity
 import com.commcrete.stardust.room.new_db.message.MessageExtraData
 import com.commcrete.stardust.room.new_db.message.MessageState
+import com.commcrete.stardust.stardust.model.StardustFileStartParserV2
 import com.commcrete.stardust.stardust.model.StardustPackage
 import com.commcrete.stardust.stardust.model.V2DataPacket
 import com.commcrete.stardust.stardust.model.V2HeaderData
@@ -36,14 +37,18 @@ import java.util.zip.GZIPInputStream
  * Receives a V2 ("ST1") file transfer.
  *
  * The receiver is registered by [com.commcrete.stardust.stardust.StardustPackageHandler] when it
- * sees an ST1 header packet. Subsequent data/parity packets are routed here by transport key.
+ * sees an ST1 header packet — the first one or a later copy — or, when the first header was lost,
+ * when V2 data packets arrive with no transfer open. Subsequent data/parity packets are routed
+ * here by transport key.
  *
  * Key differences from [FileReceiver] (V1):
  *  - RS slot 0 is the 58-byte header_vector sent as part of the ST1 header packet itself; the
  *    sender transmits N-1 data/parity wire packets in addition to the header.
  *  - N (total slots) and P (parity count) are discovered lazily from the arriving data packets
  *    (odd-indexed → meta=N, even-indexed → meta=P). Up to [MAX_PENDING] packets that arrive
- *    before the header is processed are buffered and replayed.
+ *    before the header is processed are buffered and replayed. With the first header lost they
+ *    wait for the next header copy; no row exists until a header arrives. With every copy lost
+ *    too, the header (slot 0) is rebuilt from parity once enough are held.
  *  - Decompression is driven by [V2HeaderData.encodingWireBits]:
  *      0   → gzip (or raw for IMAGE)
  *      1   → PigN: payload is [method(1 byte)] + [PigN compressed bytes]
@@ -66,6 +71,7 @@ class FileReceiverV2(
 
     // Data packets that arrive on the lane before the header has been processed.
     private val pendingPackets = ArrayDeque<V2DataPacket>()
+    private var pendingOverflowLogged = false
 
     private var gapTimer: Job? = null
 
@@ -75,6 +81,13 @@ class FileReceiverV2(
     private val outcome = AtomicReference(Outcome.NONE)
 
     @Volatile var data: FileUtils.FileTransferData.Receive? = null
+
+    /**
+     * [headerKeyOf] this transfer's header once known — from a header packet or rebuilt from
+     * parity. Read by the handler when the transfer settles, to tell its leftover packets apart.
+     */
+    @Volatile var headerKey: String? = null
+        private set
 
     private val rowMutex = Mutex()
     @Volatile private var messageId: Long? = null
@@ -88,22 +101,7 @@ class FileReceiverV2(
         lane.launch {
             if (isDisposed) return@launch
             if (headerData != null) return@launch  // copy-header or duplicate; first wins
-            headerData = hd
-            slots[0] = hd.headerVector
-            val fileType = contentTypeToFileType(hd.contentTypeBits)
-            data = FileUtils.FileTransferData.Receive(
-                id = transferKey,
-                chatId = stardustPackage.chatId,
-                senderId = stardustPackage.senderId,
-                fileName = hd.fileName,
-                fileEnding = hd.fileExtension,
-                fileType = fileType,
-                numOfPackages = totalSlots ?: 0,
-                deliveryChannel = stardustPackage.stardustControlByte.stardustDeliveryType,
-                timestamp = startedAtMs,
-                spare = parityCount ?: 0,
-                originalSize = hd.originalSize,
-            )
+            acceptHeader(hd)
             startInFlightRow()
             val pending = pendingPackets.toList()
             pendingPackets.clear()
@@ -116,7 +114,16 @@ class FileReceiverV2(
         lane.launch {
             if (isDisposed) return@launch
             if (headerData == null) {
-                if (pendingPackets.size < MAX_PENDING) pendingPackets.addLast(dp)
+                if (pendingPackets.size < MAX_PENDING) {
+                    pendingPackets.addLast(dp)
+                } else if (!pendingOverflowLogged) {
+                    pendingOverflowLogged = true
+                    StardustLog.w(LogType.FILES, TAG, "V2 packets past $MAX_PENDING with no header; later ones dropped")
+                }
+                // Timed from the first held packet: if no header copy ever comes, this settles
+                // the transfer instead of holding the packets forever.
+                resetGapTimer()
+                tryHeaderlessDecode()
                 return@launch
             }
             processDataPacket(dp)
@@ -160,6 +167,91 @@ class FileReceiverV2(
     }
 
     // ── Internal lane-only logic ──────────────────────────────────────────────────────────────
+
+    private fun acceptHeader(hd: V2HeaderData) {
+        headerData = hd
+        headerKey = headerKeyOf(hd.headerVector)
+        slots[0] = hd.headerVector
+        data = FileUtils.FileTransferData.Receive(
+            id = transferKey,
+            chatId = stardustPackage.chatId,
+            senderId = stardustPackage.senderId,
+            fileName = hd.fileName,
+            fileEnding = hd.fileExtension,
+            fileType = contentTypeToFileType(hd.contentTypeBits),
+            numOfPackages = totalSlots ?: 0,
+            deliveryChannel = stardustPackage.stardustControlByte.stardustDeliveryType,
+            timestamp = startedAtMs,
+            spare = parityCount ?: 0,
+            originalSize = hd.originalSize,
+        )
+    }
+
+    /**
+     * The header and every copy of it were lost. The header is RS slot 0, so once enough slots
+     * are held the decoder rebuilds it. Nothing is recorded unless the whole file decodes and
+     * decompresses: held packets may be V1 packages that only look like V2, and a wrong guess
+     * must leave no failed row. No in-flight row either — there was no name to show — so the
+     * transfer appears in the conversation as received.
+     */
+    private fun tryHeaderlessDecode() {
+        val rebuilt = rebuildWithoutHeader(pendingPackets) ?: return
+        StardustLog.i(LogType.FILES, TAG, "V2 header and its copies lost; rebuilt from parity")
+        totalSlots = rebuilt.totalSlots
+        parityCount = rebuilt.parityCount
+        rebuilt.held.forEach { (i, s) -> slots[i] = s }
+        pendingPackets.clear()
+        acceptHeader(rebuilt.header)
+        saveFile(rebuilt.fileBytes, rebuilt.header)
+    }
+
+    /** A file rebuilt with no header packet; see [rebuildWithoutHeader]. */
+    internal class Rebuilt(
+        val header: V2HeaderData,
+        val fileBytes: ByteArray,
+        val totalSlots: Int,
+        /** Null when no even-indexed packet arrived and P was estimated. */
+        val parityCount: Int?,
+        val held: Map<Int, ByteArray>,
+    )
+
+    /**
+     * The file and its header from data packets alone, or null while they are not enough or do
+     * not decode to a file: a guessed P, a stray V1 package or too few slots. Uses no receiver
+     * state; not logged, as it runs per held packet.
+     */
+    internal fun rebuildWithoutHeader(packets: Collection<V2DataPacket>): Rebuilt? {
+        val n = packets.firstOrNull { it.rsIndex % 2 == 1 }?.meta ?: return null
+        val pKnown = packets.firstOrNull { it.rsIndex % 2 == 0 }?.meta
+        val p = pKnown ?: estimatedParity(n)
+        val k = n - p
+        // k counts slot 0; a file has at least one data slot after it.
+        if (k < 2) return null
+        val held = HashMap<Int, ByteArray>()
+        packets.forEach { if (it.rsIndex in 1 until n) held.putIfAbsent(it.rsIndex, it.payload) }
+        if (held.size < k) return null
+        val rs = ReedSolomon(totalDataPackets = k, totalParityPackets = p)
+        if (!rs.canRecover((0 until n).filterNotTo(mutableSetOf()) { it in held })) return null
+        return try {
+            val decoded = rs.decode((0 until n).map { held[it] })
+            val hd = StardustFileStartParserV2().parseHeaderVector(decoded[0], copyLevel = 0)
+            if (!isPlausible(hd)) return null
+            val fileBytes = decompressV2(assemblePayload(decoded.subList(1, decoded.size), hd.padding), hd)
+            // originalSize is the raw file's length (FileSender.computeOriginalSize); 0xFFFFFF means
+            // "16 MiB or more". Not checked for images: PigN may not give back the sender's exact bytes.
+            val sizeKnown = hd.originalSize in 1 until 0xFFFFFF
+            if (sizeKnown && hd.contentTypeBits != CONTENT_TYPE_IMAGE && fileBytes.size != hd.originalSize) return null
+            Rebuilt(hd, fileBytes, n, pKnown, held)
+        } catch (e: Exception) {
+            // Not decodable yet: the next held packet tries again, and the gap timer settles the
+            // transfer if none does (checkData).
+            null
+        }
+    }
+
+    /** Field values a real sender can produce (FileSender.buildHeaderVectorV2). */
+    private fun isPlausible(hd: V2HeaderData): Boolean =
+        hd.encodingWireBits in 0..1 && hd.contentTypeBits in 0..2 && hd.padding < CHUNK_SIZE
 
     private fun processDataPacket(dp: V2DataPacket) {
         // rsIndex (1-based) equals 0-based codeword index since slot 0 is the header.
@@ -270,6 +362,13 @@ class FileReceiverV2(
 
     private fun checkData(failure: FileFailure) {
         if (isDisposed) return
+        if (headerData == null) {
+            // No header copy arrived: nothing names the file and no row exists, so the log line
+            // is all there is to record. tryDecode needs the header and would stop silently.
+            StardustLog.w(LogType.FILES, TAG, "V2 packets held with no header: ${pendingPackets.size}; none arrived")
+            updateFailure(failure)
+            return
+        }
         val n = totalSlots ?: run { updateFailure(failure); return }
         val pKnown = parityCount
         val p = pKnown ?: estimatedParity(n)
@@ -453,8 +552,19 @@ class FileReceiverV2(
 
     companion object {
         private const val TAG = "FileReceiverV2"
+        /** FileSender.FILE_CHUNK_SIZE_V2: every slot's size; padding is always less. */
+        private const val CHUNK_SIZE = 58
+        /** contentTypeBits of an image; see [contentTypeToFileType]. */
+        private const val CONTENT_TYPE_IMAGE = 1
+
+        /** One header, one key: the handler and this receiver must build it the same way. */
+        fun headerKeyOf(headerVector: ByteArray): String =
+            headerVector.joinToString("") { "%02x".format(it) }
+
+        /** Keep equal to StardustPackageHandler's V2_SETTLED_TAIL_WINDOW_MS. */
         private const val GAP_TIMEOUT_MS = 30_000L
-        private const val MAX_PENDING = 16
+        /** Covers slots 1–27: the packets before header copy 3 (sent after slot 27 = 3^3). */
+        private const val MAX_PENDING = 32
 
         /** Used when P hasn't arrived yet: ceil(15% of N), minimum 2. */
         fun estimatedParity(n: Int): Int = ceil(n * 0.15).toInt().coerceAtLeast(2)
@@ -472,6 +582,18 @@ class FileReceiverV2(
             val source = listOf(
                 transportKey, hd.fileName, hd.fileExtension, hd.originalSize, startedAtMs, sequence,
             ).joinToString("_")
+            return MessageDigest.getInstance("MD5")
+                .digest(source.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+                .take(16)
+        }
+
+        /**
+         * The id of a transfer opened by data packets, before any header: the header is what
+         * [transferId] is built from. Kept for the transfer's life once a header copy arrives.
+         */
+        fun headerlessTransferId(transportKey: String, startedAtMs: Long, sequence: Long): String {
+            val source = listOf("headerless", transportKey, startedAtMs, sequence).joinToString("_")
             return MessageDigest.getInstance("MD5")
                 .digest(source.toByteArray(Charsets.UTF_8))
                 .joinToString("") { "%02x".format(it) }

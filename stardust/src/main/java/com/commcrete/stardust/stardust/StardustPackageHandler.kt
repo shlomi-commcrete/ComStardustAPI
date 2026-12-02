@@ -52,6 +52,7 @@ import com.commcrete.stardust.util.DataManager
 import com.commcrete.stardust.util.FileReceiver
 import com.commcrete.stardust.util.FileReceiverV2
 import com.commcrete.stardust.stardust.model.StardustFileStartParserV2
+import com.commcrete.stardust.stardust.model.V2DataPacket
 import com.commcrete.stardust.stardust.model.V2HeaderData
 import com.commcrete.stardust.util.GroupsUtils
 import com.commcrete.stardust.util.RegisteredUserUtils
@@ -84,6 +85,13 @@ private const val TAG = "StardustPackageHandler"
  */
 private const val V2_DUPLICATE_START_WINDOW_MS = 5_000L
 
+/**
+ * How long after the last packet of a settled V2 transfer its leftover slots and header copies are
+ * still taken as its tail, not a new transfer. The same gap that settles an open transfer
+ * (FileReceiverV2.GAP_TIMEOUT_MS); keep the two equal.
+ */
+private const val V2_SETTLED_TAIL_WINDOW_MS = 30_000L
+
 internal class StardustPackageHandler(private var clientConnection: ClientConnection? = null) {
 
     private val fileReceivers = ConcurrentHashMap<String, FileReceiver>()
@@ -98,6 +106,20 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
      * Guarded by [packageProcessingLock] with the two maps above.
      */
     private val openV2Starts = HashMap<String, Pair<String, Long>>()
+
+    /**
+     * Transfer keys of V2 receivers opened by data packets whose start was lost; each leaves this
+     * set when a header copy reaches it. Guarded by [packageProcessingLock].
+     */
+    private val headerlessV2 = HashSet<String>()
+
+    /**
+     * Transport key → header (hex) of the V2 transfer that last settled on it, and when a packet of
+     * it was last seen. A transfer can decode before its last slot; the slots and header copies
+     * still on the air must not open a second receiver, which would fail as MISSING. Guarded by
+     * [packageProcessingLock].
+     */
+    private val settledV2ByTransport = HashMap<String, Pair<String, Long>>()
     private val fileTransferCounter = AtomicLong(0)
     private val packageProcessingLock = Any()
     private val handlerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -212,6 +234,8 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
             fileReceiversV2.clear()
             activeTransferByTransportV2.clear()
             openV2Starts.clear()
+            headerlessV2.clear()
+            settledV2ByTransport.clear()
         }
         handler.removeCallbacks(runnable)
         handler.removeCallbacksAndMessages(null)
@@ -640,6 +664,17 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
         fun registerReceiver(startData: StardustFileStartPackage) {
             // A new transfer: the "no transfer open" line may log again.
             logRepeats(fileLogOnce.reset())
+            // V1 data packages can look like V2 ones, so a V1 transfer whose start was lost may have
+            // opened a header-less V2 receiver here. The V2 route is checked first and would take
+            // this transfer's packages.
+            synchronized(packageProcessingLock) {
+                settledV2ByTransport.remove(transportKey)
+                activeTransferByTransportV2[transportKey]?.takeIf { it in headerlessV2 }?.let { key ->
+                    activeTransferByTransportV2.remove(transportKey, key)
+                    headerlessV2.remove(key)
+                    fileReceiversV2.remove(key)?.dispose()
+                }
+            }
             val startedAtMs = System.currentTimeMillis()
             val transferKey = FileReceiver.transferId(
                 transportKey = transportKey,
@@ -680,19 +715,123 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
             receiver.start()
         }
 
-        fun registerV2Receiver(hd: V2HeaderData) {
-            if (hd.copyLevel > 0) {
-                // Copy-header: route to the existing receiver if one is open.
-                val activeKey = activeTransferByTransportV2[transportKey] ?: return
-                fileReceiversV2[activeKey]?.addHeaderPacket(hd)
-                return
+        /**
+         * Whether a packet on this transport belongs to the V2 transfer that last settled on it:
+         * same header ([headerKey], or any for a data packet, which carries none), and within
+         * [V2_SETTLED_TAIL_WINDOW_MS] of its last packet. A match extends the window. Call under
+         * [packageProcessingLock].
+         */
+        fun isSettledV2Tail(headerKey: String?, nowMs: Long): Boolean {
+            val (settledKey, lastSeenMs) = settledV2ByTransport[transportKey] ?: return false
+            if (nowMs - lastSeenMs > V2_SETTLED_TAIL_WINDOW_MS || (headerKey != null && headerKey != settledKey)) {
+                settledV2ByTransport.remove(transportKey)
+                return false
             }
+            settledV2ByTransport[transportKey] = settledKey to nowMs
+            return true
+        }
+
+        /**
+         * Opens a V2 receiver on this transport, replacing the one open there. Call under
+         * [packageProcessingLock].
+         */
+        fun openV2Receiver(transferKey: String, startedAtMs: Long): FileReceiverV2 {
+            // A new transfer: the "no transfer open" line may log again.
+            logRepeats(fileLogOnce.reset())
+            settledV2ByTransport.remove(transportKey)
+            val receiver = FileReceiverV2(mPackage, transferKey, startedAtMs) { settled ->
+                synchronized(packageProcessingLock) {
+                    // Settled with a header (received, or rebuilt from parity): every transport
+                    // routed to it keeps its tail out of a new receiver, see settledV2ByTransport.
+                    val settledHeader = settled.headerKey
+                    if (settledHeader != null) {
+                        val nowMs = System.currentTimeMillis()
+                        activeTransferByTransportV2.filterValues { it == transferKey }.keys.forEach {
+                            settledV2ByTransport[it] = settledHeader to nowMs
+                        }
+                    }
+                    val activeKey = activeTransferByTransportV2[transportKey]
+                    if (activeKey == transferKey) {
+                        fileReceiversV2.remove(transferKey)
+                        activeTransferByTransportV2.remove(transportKey, transferKey)
+                    }
+                    // Transports that were pointed at this receiver by a repeated start: left
+                    // behind, each would keep routing that sender's packages to a receiver that
+                    // is gone and keep V1 packages from reaching the V1 path.
+                    activeTransferByTransportV2.values.removeAll { it == transferKey }
+                    openV2Starts.values.removeAll { it.first == transferKey }
+                    headerlessV2.remove(transferKey)
+                }
+            }
+            val previousKey = activeTransferByTransportV2.put(transportKey, transferKey)
+            if (previousKey != null && previousKey != transferKey) {
+                headerlessV2.remove(previousKey)
+                fileReceiversV2.remove(previousKey)?.dispose()
+            }
+            fileReceiversV2[transferKey] = receiver
+            return receiver
+        }
+
+        /**
+         * V2 data with no transfer open on this transport: the start was lost. Opens a receiver
+         * that holds the packets until a header copy arrives (one follows slot 3, 9, 27, …), so
+         * the slots before it still count.
+         */
+        fun openHeaderlessV2Receiver(dp: V2DataPacket) {
+            val nowMs = System.currentTimeMillis()
+            synchronized(packageProcessingLock) {
+                // Another thread may have opened one since the routing check.
+                activeTransferByTransportV2[transportKey]?.let { fileReceiversV2[it] }?.let {
+                    it.addDataPacket(dp)
+                    return
+                }
+                if (isSettledV2Tail(headerKey = null, nowMs = nowMs)) {
+                    if (fileLogOnce.first("v2-tail")) {
+                        StardustLog.d(LogType.FILES, TAG) { "V2 packets after their transfer settled; dropped" }
+                    }
+                    return
+                }
+                val transferKey = FileReceiverV2.headerlessTransferId(
+                    transportKey = transportKey,
+                    startedAtMs = nowMs,
+                    sequence = fileTransferCounter.incrementAndGet(),
+                )
+                val receiver = openV2Receiver(transferKey, nowMs)
+                headerlessV2.add(transferKey)
+                StardustLog.i(LogType.FILES, TAG, "V2 packets with no start; held for a header copy")
+                receiver.addDataPacket(dp)
+            }
+        }
+
+        fun registerV2Receiver(hd: V2HeaderData) {
             val startedAtMs = System.currentTimeMillis()
-            val headerKey = hd.headerVector.joinToString("") { "%02x".format(it) }
+            val headerKey = FileReceiverV2.headerKeyOf(hd.headerVector)
             // Check and register as one step: copies of a start frame can be handled on different
             // threads at the same moment, and each would otherwise open its own receiver — and so its
             // own chat row — for the one file.
             synchronized(packageProcessingLock) {
+                if (hd.copyLevel > 0) {
+                    // Copy-header: route to the existing receiver if one is open.
+                    val activeKey = activeTransferByTransportV2[transportKey]
+                    val active = activeKey?.let { fileReceiversV2[it] }
+                    if (activeKey != null && active != null) {
+                        if (headerlessV2.remove(activeKey)) {
+                            // The receiver opened by data packets gets its header: its row appears
+                            // and the held slots replay.
+                            openV2Starts[headerKey] = activeKey to startedAtMs
+                            StardustLog.i(LogType.FILES, TAG, "V2 start lost; header copy ${hd.copyLevel} recovered the transfer")
+                        }
+                        active.addHeaderPacket(hd)
+                        return
+                    }
+                    if (isSettledV2Tail(headerKey, startedAtMs)) {
+                        StardustLog.d(LogType.FILES, TAG) { "V2 header copy after its transfer settled; dropped" }
+                        return
+                    }
+                    // No receiver: the start and every packet before this copy were lost. Opened
+                    // as the start would have opened it; the copy carries the same header.
+                    StardustLog.i(LogType.FILES, TAG, "V2 start lost; transfer opened from header copy ${hd.copyLevel}")
+                }
                 val openedBy = openV2Starts[headerKey]
                     ?.takeIf { (key, openedAtMs) ->
                         startedAtMs - openedAtMs < V2_DUPLICATE_START_WINDOW_MS && fileReceiversV2.containsKey(key)
@@ -706,32 +845,15 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
                     StardustLog.d(LogType.FILES, TAG) { "V2 start repeated for an open transfer; no second receiver" }
                     return
                 }
-                logRepeats(fileLogOnce.reset())
                 val transferKey = FileReceiverV2.transferId(
                     transportKey = transportKey,
                     hd = hd,
                     startedAtMs = startedAtMs,
                     sequence = fileTransferCounter.incrementAndGet(),
                 )
-                val receiver = FileReceiverV2(mPackage, transferKey, startedAtMs) {
-                    synchronized(packageProcessingLock) {
-                        val activeKey = activeTransferByTransportV2[transportKey]
-                        if (activeKey == transferKey) {
-                            fileReceiversV2.remove(transferKey)
-                            activeTransferByTransportV2.remove(transportKey, transferKey)
-                        }
-                        // Transports that were pointed at this receiver by a repeated start: left
-                        // behind, each would keep routing that sender's packages to a receiver that
-                        // is gone and keep V1 packages from reaching the V1 path.
-                        activeTransferByTransportV2.values.removeAll { it == transferKey }
-                        openV2Starts.values.removeAll { it.first == transferKey }
-                    }
-                }
-                val previousKey = activeTransferByTransportV2.put(transportKey, transferKey)
-                if (previousKey != null && previousKey != transferKey) {
-                    fileReceiversV2.remove(previousKey)?.dispose()
-                }
-                fileReceiversV2[transferKey] = receiver
+                // Replaces a header-less receiver here too: before a first header, its packets
+                // belonged to an earlier transfer.
+                val receiver = openV2Receiver(transferKey, startedAtMs)
                 openV2Starts[headerKey] = transferKey to startedAtMs
                 receiver.addHeaderPacket(hd)
             }
@@ -752,6 +874,11 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
                     val activeKey = activeTransferByTransportV2[transportKey] ?: return@let
                     fileReceiversV2[activeKey]?.addDataPacket(dp)
                 }
+            }
+            // V1 packages with no V1 transfer open were dropped anyway; taking the ones shaped like
+            // V2 costs nothing if they turn out to be V1.
+            !activeTransferByTransport.containsKey(transportKey) && parserV2.isDataPacket(mPackage) -> {
+                parserV2.parseDataPacket(mPackage)?.let { openHeaderlessV2Receiver(it) }
             }
             else -> {
                 StardustFileParser().parseFile(bittelPackage = mPackage)?.let { fileData ->

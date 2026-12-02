@@ -57,17 +57,35 @@ class StardustFileStartParserV2 {
         if (d.size < 63) return null
         // d[1..3] = "ST1" already matched by the caller
         val hv = ByteArray(58) { (d[4 + it] and 0xFF).toByte() }
-        val category         = d[4] and 0xFF
+        return parseHeaderVector(hv, copyLevel = d[62] and 0xFF)
+    }
+
+    /**
+     * Reads a 58-byte header_vector (layout above, offsets relative to it). Also used on slot 0 as
+     * the RS decoder rebuilds it when no header packet arrived.
+     */
+    fun parseHeaderVector(hv: ByteArray, copyLevel: Int): V2HeaderData {
+        val category         = hv[0].toInt() and 0xFF
         val encodingWireBits = (category ushr 5) and 0x07
         val contentTypeBits  = category and 0x1F
-        val padding          = d[5] and 0xFF
-        val extBytes  = ByteArray(5)  { (d[6  + it] and 0xFF).toByte() }
-        val nameBytes = ByteArray(48) { (d[11 + it] and 0xFF).toByte() }
-        val origSize  = ((d[59] and 0xFF) shl 16) or ((d[60] and 0xFF) shl 8) or (d[61] and 0xFF)
-        val copyLevel = d[62] and 0xFF
+        val padding          = hv[1].toInt() and 0xFF
+        val extBytes  = hv.copyOfRange(2, 7)
+        val nameBytes = hv.copyOfRange(7, 55)
+        val origSize  = ((hv[55].toInt() and 0xFF) shl 16) or ((hv[56].toInt() and 0xFF) shl 8) or (hv[57].toInt() and 0xFF)
         val ext  = String(extBytes.filter  { it != 0.toByte() }.toByteArray(), Charsets.UTF_8)
         val name = String(nameBytes.filter { it != 0.toByte() }.toByteArray(), Charsets.UTF_8)
         return V2HeaderData(encodingWireBits, contentTypeBits, padding, ext, name, origSize, copyLevel, hv)
+    }
+
+    /**
+     * Whether [mPackage] has the shape of a V2 data/parity packet. Only for packets that arrive with
+     * no transfer open: a V1 data package can share this shape, so it is a guess, not a decision.
+     */
+    fun isDataPacket(mPackage: StardustPackage): Boolean {
+        val d = mPackage.data ?: return false
+        if (d.size < WIRE_SIZE || d[0] != WIRE_SIZE - 1) return false
+        if (d[1] == 0x53 && d[2] == 0x54 && d[3] == 0x31) return false  // "ST1": a header
+        return (((d[1] and 0xFF) shl 8) or (d[2] and 0xFF)) != 0
     }
 
     fun parseDataPacket(mPackage: StardustPackage): V2DataPacket? {
@@ -78,5 +96,10 @@ class StardustFileStartParserV2 {
         val meta    = ((d[3] and 0xFF) shl 8) or (d[4] and 0xFF)
         val payload = ByteArray(58) { (d[5 + it] and 0xFF).toByte() }
         return V2DataPacket(rsIndex, meta, payload)
+    }
+
+    private companion object {
+        /** Every V2 wire packet is 63 bytes; byte 0 holds 62, the length after it. */
+        const val WIRE_SIZE = 63
     }
 }
