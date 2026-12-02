@@ -89,6 +89,13 @@ class FileReceiverV2(
     @Volatile var headerKey: String? = null
         private set
 
+    /**
+     * The highest slot index that reached this receiver. Slots go out in index order, so after
+     * the transfer settles a lower index from the same sender is a new transfer, not its tail.
+     */
+    @Volatile var highestIndex: Int = 0
+        private set
+
     private val rowMutex = Mutex()
     @Volatile private var messageId: Long? = null
 
@@ -113,6 +120,7 @@ class FileReceiverV2(
     fun addDataPacket(dp: V2DataPacket) {
         lane.launch {
             if (isDisposed) return@launch
+            if (dp.rsIndex > highestIndex) highestIndex = dp.rsIndex
             if (headerData == null) {
                 if (pendingPackets.size < MAX_PENDING) {
                     pendingPackets.addLast(dp)
@@ -238,9 +246,10 @@ class FileReceiverV2(
             if (!isPlausible(hd)) return null
             val fileBytes = decompressV2(assemblePayload(decoded.subList(1, decoded.size), hd.padding), hd)
             // originalSize is the raw file's length (FileSender.computeOriginalSize); 0xFFFFFF means
-            // "16 MiB or more". Not checked for images: PigN may not give back the sender's exact bytes.
+            // "16 MiB or more". Images too: PigN's JPEG_JXL restores the JPEG byte for byte
+            // (PigN docs/FORMAT.md), and a raw image is the file itself.
             val sizeKnown = hd.originalSize in 1 until 0xFFFFFF
-            if (sizeKnown && hd.contentTypeBits != CONTENT_TYPE_IMAGE && fileBytes.size != hd.originalSize) return null
+            if (sizeKnown && fileBytes.size != hd.originalSize) return null
             Rebuilt(hd, fileBytes, n, pKnown, held)
         } catch (e: Exception) {
             // Not decodable yet: the next held packet tries again, and the gap timer settles the
@@ -554,8 +563,6 @@ class FileReceiverV2(
         private const val TAG = "FileReceiverV2"
         /** FileSender.FILE_CHUNK_SIZE_V2: every slot's size; padding is always less. */
         private const val CHUNK_SIZE = 58
-        /** contentTypeBits of an image; see [contentTypeToFileType]. */
-        private const val CONTENT_TYPE_IMAGE = 1
 
         /** One header, one key: the handler and this receiver must build it the same way. */
         fun headerKeyOf(headerVector: ByteArray): String =

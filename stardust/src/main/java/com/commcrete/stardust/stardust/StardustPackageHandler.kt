@@ -114,12 +114,17 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
     private val headerlessV2 = HashSet<String>()
 
     /**
-     * Transport key → header (hex) of the V2 transfer that last settled on it, and when a packet of
-     * it was last seen. A transfer can decode before its last slot; the slots and header copies
-     * still on the air must not open a second receiver, which would fail as MISSING. Guarded by
-     * [packageProcessingLock].
+     * Transport key → the V2 transfer that last settled on it. A transfer can decode before its
+     * last slot; the slots and header copies still on the air must not open a second receiver,
+     * which would fail as MISSING. Guarded by [packageProcessingLock].
      */
-    private val settledV2ByTransport = HashMap<String, Pair<String, Long>>()
+    private val settledV2ByTransport = HashMap<String, SettledV2>()
+
+    /**
+     * [headerKey] of a settled V2 transfer; when a packet of it was last seen; the highest slot
+     * index seen. Slots go out in index order, so a lower one is the sender starting again.
+     */
+    private data class SettledV2(val headerKey: String, val lastSeenMs: Long, val lastIndex: Int)
     private val fileTransferCounter = AtomicLong(0)
     private val packageProcessingLock = Any()
     private val handlerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -717,17 +722,24 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
 
         /**
          * Whether a packet on this transport belongs to the V2 transfer that last settled on it:
-         * same header ([headerKey], or any for a data packet, which carries none), and within
-         * [V2_SETTLED_TAIL_WINDOW_MS] of its last packet. A match extends the window. Call under
+         * within [V2_SETTLED_TAIL_WINDOW_MS] of its last packet, and for a header copy the same
+         * header ([headerKey]); for a data packet ([rsIndex]) a slot not below the last one seen —
+         * a lower one is the same file sent again. A match extends the window. Call under
          * [packageProcessingLock].
          */
-        fun isSettledV2Tail(headerKey: String?, nowMs: Long): Boolean {
-            val (settledKey, lastSeenMs) = settledV2ByTransport[transportKey] ?: return false
-            if (nowMs - lastSeenMs > V2_SETTLED_TAIL_WINDOW_MS || (headerKey != null && headerKey != settledKey)) {
+        fun isSettledV2Tail(headerKey: String?, rsIndex: Int?, nowMs: Long): Boolean {
+            val settled = settledV2ByTransport[transportKey] ?: return false
+            val isTail = nowMs - settled.lastSeenMs <= V2_SETTLED_TAIL_WINDOW_MS &&
+                (headerKey == null || headerKey == settled.headerKey) &&
+                (rsIndex == null || rsIndex >= settled.lastIndex)
+            if (!isTail) {
                 settledV2ByTransport.remove(transportKey)
                 return false
             }
-            settledV2ByTransport[transportKey] = settledKey to nowMs
+            settledV2ByTransport[transportKey] = settled.copy(
+                lastSeenMs = nowMs,
+                lastIndex = maxOf(settled.lastIndex, rsIndex ?: 0),
+            )
             return true
         }
 
@@ -747,7 +759,7 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
                     if (settledHeader != null) {
                         val nowMs = System.currentTimeMillis()
                         activeTransferByTransportV2.filterValues { it == transferKey }.keys.forEach {
-                            settledV2ByTransport[it] = settledHeader to nowMs
+                            settledV2ByTransport[it] = SettledV2(settledHeader, nowMs, settled.highestIndex)
                         }
                     }
                     val activeKey = activeTransferByTransportV2[transportKey]
@@ -785,7 +797,7 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
                     it.addDataPacket(dp)
                     return
                 }
-                if (isSettledV2Tail(headerKey = null, nowMs = nowMs)) {
+                if (isSettledV2Tail(headerKey = null, rsIndex = dp.rsIndex, nowMs = nowMs)) {
                     if (fileLogOnce.first("v2-tail")) {
                         StardustLog.d(LogType.FILES, TAG) { "V2 packets after their transfer settled; dropped" }
                     }
@@ -824,7 +836,7 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
                         active.addHeaderPacket(hd)
                         return
                     }
-                    if (isSettledV2Tail(headerKey, startedAtMs)) {
+                    if (isSettledV2Tail(headerKey = headerKey, rsIndex = null, nowMs = startedAtMs)) {
                         StardustLog.d(LogType.FILES, TAG) { "V2 header copy after its transfer settled; dropped" }
                         return
                     }

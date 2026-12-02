@@ -359,8 +359,23 @@ interface StardustAPICallbacks {
     fun receivePTT(stardustAPIPackage: StardustAPIPackage, byteArray : ByteArray)
     fun startedReceivingPTT(stardustAPIPackage: StardustAPIPackage, file: File)
     fun stopReceivingPTT(stardustAPIPackage: StardustAPIPackage)
+    /**
+     * An incoming image transfer completed and [file] is saved. Its RECEIVED row is written
+     * concurrently and may not exist yet. Called on the main thread.
+     */
     fun receiveImage(data: FileTransferData.Receive, file: File)
+
+    /**
+     * An incoming file or contact transfer completed and [file] is saved. Its RECEIVED row is
+     * written concurrently and may not exist yet. Called on the main thread.
+     */
     fun receiveFile(data: FileTransferData.Receive, file: File)
+
+    /**
+     * Progress of an incoming transfer, by [FileTransferData.Receive.id]. Called on the main
+     * thread. A V2 transfer whose header and every copy were lost reports none: it shows up
+     * first through [receiveFile] / [receiveImage].
+     */
     fun receiveFileStatus(
         data: FileTransferData.Receive,
         percentage: Int,

@@ -37,15 +37,17 @@ class FileReceiverV2RebuildTest {
 
     private class Sent(val file: ByteArray, val packets: List<V2DataPacket>, val n: Int, val p: Int)
 
-    private fun send(fileSize: Int, parity: Int, originalSize: Int = fileSize, seed: Int = 1): Sent {
+    /** [rawImage]: encoding 0 on an IMAGE — sent as the file's own bytes, no compression. */
+    private fun send(fileSize: Int, parity: Int, originalSize: Int = fileSize, seed: Int = 1, rawImage: Boolean = false): Sent {
         // Text-like content so gzip has something to do; the receiver only needs it to round-trip.
         val file = ByteArray(fileSize) { ('a' + Random(seed + it).nextInt(4)).code.toByte() }
-        val compressed = ByteArrayOutputStream().also { o -> GZIPOutputStream(o).use { it.write(file) } }.toByteArray()
-        val chunks = compressed.toList().chunked(58).map { it.toByteArray() }.toMutableList()
+        val payload = if (rawImage) file
+            else ByteArrayOutputStream().also { o -> GZIPOutputStream(o).use { it.write(file) } }.toByteArray()
+        val chunks = payload.toList().chunked(58).map { it.toByteArray() }.toMutableList()
         val padding = 58 - chunks.last().size
         chunks[chunks.lastIndex] = chunks.last().copyOf(58)
         val hv = ByteArray(58)
-        hv[0] = 0  // encoding 0 (gzip), content type 0 (FILE)
+        hv[0] = if (rawImage) 1 else 0  // encoding 0; content type 1 (IMAGE) or 0 (FILE)
         hv[1] = padding.toByte()
         "txt".toByteArray().copyInto(hv, 2)
         "notes".toByteArray().copyInto(hv, 7)
@@ -94,6 +96,24 @@ class FileReceiverV2RebuildTest {
     @Test
     fun `decoded size disagrees with the header's original size — nothing`() {
         val sent = send(fileSize = 300, parity = 2, originalSize = 301)
+        assertNull(receiver.rebuildWithoutHeader(sent.packets))
+    }
+
+    @Test
+    fun `raw image, header and copies lost — rebuilt`() {
+        val sent = send(fileSize = 200, parity = 2, rawImage = true)
+        val rebuilt = assertRebuilt(receiver.rebuildWithoutHeader(sent.packets))
+        assertArrayEquals(sent.file, rebuilt.fileBytes)
+        assertEquals(1, rebuilt.header.contentTypeBits)
+    }
+
+    /**
+     * Regression: images were exempt from the size check, and a raw image decompresses from any
+     * bytes — the one header shape stray V1 packages could pass with.
+     */
+    @Test
+    fun `raw image whose size disagrees with the header — nothing`() {
+        val sent = send(fileSize = 200, parity = 2, originalSize = 199, rawImage = true)
         assertNull(receiver.rebuildWithoutHeader(sent.packets))
     }
 
