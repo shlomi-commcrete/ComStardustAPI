@@ -101,6 +101,8 @@ android {
         buildConfig = true // ✅ Enable BuildConfig for library module
         aidl = true // IRemoteMic: the remote microphone's binder interface (audio/v2/framework/remote)
     }
+    // MigrationTestHelper reads the exported schemas (see kapt room.schemaLocation above) as assets.
+    sourceSets.getByName("androidTest").assets.srcDir("$projectDir/schemas")
     defaultConfig {
         minSdk = 26
 
@@ -224,6 +226,8 @@ dependencies {
 
     // optional - Test helpers
     testImplementation("androidx.room:room-testing:$room_version")
+    // MigrationTestHelper: migrations are tested on a device, against the exported schemas.
+    androidTestImplementation("androidx.room:room-testing:$room_version")
 
     // optional - Paging 3 Integration
     implementation("androidx.room:room-paging:$room_version")

@@ -22,6 +22,9 @@ import com.commcrete.stardust.room.new_db.contact.ContactUserIdEntity
 import com.commcrete.stardust.room.new_db.contact.ContactGroupIdEntity
 import com.commcrete.stardust.room.new_db.contact.DeviceEntity
 import com.commcrete.stardust.room.new_db.message.MessageEntity
+import com.commcrete.stardust.room.new_db.message.MessageChangeDao
+import com.commcrete.stardust.room.new_db.message.MessageChangeEntity
+import com.commcrete.stardust.room.new_db.message.MessageChangeLog
 import com.commcrete.stardust.room.new_db.message.MessageDao
 import com.commcrete.stardust.util.DataManager
 import com.commcrete.stardust.util.LogType
@@ -44,6 +47,7 @@ import com.commcrete.stardust.room.new_db.contact.ContactsDao as NewContactsDao
  *  - app_contacts, app_contact_user_ids, app_devices, app_contact_devices
  *  - new_messages_table
  *  - contact_identity_log (append-only audit of identity ownership changes)
+ *  - message_changes (filled by triggers on messages; see MessageChangeLog)
  *
  * New views:
  *  - new_contacts_ (transitional compatibility projection)
@@ -61,8 +65,9 @@ import com.commcrete.stardust.room.new_db.contact.ContactsDao as NewContactsDao
         MessageEntity::class,
         ChatParticipantEntity::class,
         ContactIdentityLogEntity::class,
+        MessageChangeEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = true
 )
 @TypeConverters(
@@ -78,6 +83,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun appContactsDao(): NewContactsDao
     abstract fun appMessagesDao(): MessageDao
     abstract fun appContactIdentityLogDao(): ContactIdentityLogDao
+    abstract fun appMessageChangeDao(): MessageChangeDao
 
     companion object {
 
@@ -122,6 +128,32 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Adds `message_changes` and the triggers that fill it (see [MessageChangeLog]). The log
+         * starts empty: its reader starts at the present, so no history is backfilled. The
+         * CREATE must match what Room generates for [MessageChangeEntity] — see `schemas/…/3.json`.
+         */
+        internal val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `message_changes` (`seq` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                        "`message_id` INTEGER NOT NULL, `chat_id` TEXT, `kind` INTEGER NOT NULL)"
+                )
+                MessageChangeLog.createTriggers(db)
+            }
+        }
+
+        /**
+         * Room creates tables from entities, never triggers: a fresh install gets them here, an
+         * upgrade from [MIGRATION_2_3]; both run [MessageChangeLog.CREATE_TRIGGERS]. A test that
+         * builds its own database adds this callback too, or it has no change log.
+         */
+        val CREATE_CALLBACK = object : RoomDatabase.Callback() {
+            override fun onCreate(db: SupportSQLiteDatabase) {
+                MessageChangeLog.createTriggers(db)
+            }
+        }
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -148,7 +180,8 @@ abstract class AppDatabase : RoomDatabase() {
                         // device. Schemas are exported (see the room.schemaLocation
                         // kapt argument) so migrations can be written against
                         // them.
-                        .addMigrations(MIGRATION_1_2)
+                        .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                        .addCallback(CREATE_CALLBACK)
                         .build()
                         .also { INSTANCE = it }
                 }

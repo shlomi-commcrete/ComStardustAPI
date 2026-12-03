@@ -109,7 +109,7 @@ interface MessageDao {
         filterExcludeTypes: Boolean = excludeTypes != null,
     ): List<MessageEntity>
 
-    /** Strictly newer than (afterEpochMs, afterId). */
+    /** Strictly newer than (afterEpochMs, afterId). Lane WHERE shared with [loadByIds] — keep both alike. */
     @Query("""
         SELECT * FROM messages
         WHERE chat_id = :chatId AND state != 5
@@ -128,6 +128,32 @@ interface MessageDao {
         afterEpochMs: Long,
         afterId: Int,
         limit: Int,
+        types: List<MessageType>? = null,
+        excludeTypes: List<MessageType>? = null,
+        filterTypes: Boolean = types != null,
+        filterExcludeTypes: Boolean = excludeTypes != null,
+    ): List<MessageEntity>
+
+    /**
+     * The rows among [ids] that are in this lane, oldest first — what a message change re-reads
+     * (see MessageChangeLog). An id not returned has left the lane: deleted, archived, moved, or
+     * not this lane's type. Its WHERE must stay the same as [loadNewer]'s, or a change would put
+     * into a lane a row its paging would never show.
+     */
+    @Query("""
+        SELECT * FROM messages
+        WHERE chat_id = :chatId AND state != 5
+          AND (:participantId IS NULL
+               OR sender_id = :participantId OR receiver_id = :participantId)
+          AND (:filterTypes = 0 OR type IN (:types))
+          AND (:filterExcludeTypes = 0 OR type NOT IN (:excludeTypes))
+          AND id IN (:ids)
+        ORDER BY epoch_time_ms ASC, id ASC
+    """)
+    suspend fun loadByIds(
+        chatId: String,
+        participantId: String?,
+        ids: List<Int>,
         types: List<MessageType>? = null,
         excludeTypes: List<MessageType>? = null,
         filterTypes: Boolean = types != null,

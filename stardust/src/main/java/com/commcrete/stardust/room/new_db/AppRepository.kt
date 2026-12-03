@@ -29,6 +29,9 @@ import com.commcrete.stardust.room.new_db.contact.ContactsDao
 import com.commcrete.stardust.room.new_db.contact.FullContactData
 import com.commcrete.stardust.room.new_db.message.FileSummary
 import com.commcrete.stardust.room.new_db.message.FileTransferCancellation
+import com.commcrete.stardust.room.new_db.message.MessageChangeDao
+import com.commcrete.stardust.room.new_db.message.MessageChangeEvent
+import com.commcrete.stardust.room.new_db.message.MessageChangeFeed
 import com.commcrete.stardust.room.new_db.message.MessageDao
 import com.commcrete.stardust.room.new_db.message.MessageEntity
 import com.commcrete.stardust.room.new_db.internal.ChatsRepository
@@ -92,7 +95,19 @@ class AppRepository(
      * transaction on (see [inTransaction]). Defaulted like [identityLogDao].
      */
     private val database: RoomDatabase = AppDatabase.getDatabase(),
+    /**
+     * The message change log's reads. Defaulted from [database] so existing constructions keep
+     * compiling; every database passed here is an [AppDatabase].
+     */
+    messageChangeDao: MessageChangeDao = (database as AppDatabase).appMessageChangeDao(),
 ) {
+
+    /** One reader for the process — see [MessageChangeFeed]. */
+    private val messageChanges = MessageChangeFeed(
+        messageChangeDao,
+        RepositoryProvider.AppScopes.applicationScope,
+        isOpen = { database.isOpen },
+    )
 
     // ─────────────────────────────────────────────────────────────────────
     // Sub-repositories (declaration order = dependency order)  [= UNCHANGED]
@@ -694,6 +709,30 @@ class AppRepository(
         chatId, participantId, afterEpochMs, afterId, limit, types, excludeTypes,
     )
 
+    /**
+     * Changes to [chatId]'s messages, as they are written — see [MessageChangeEvent]. Wakes only
+     * for this chat. Starts with [MessageChangeEvent.Reload] once subscribed: read the state then.
+     */
+    fun observeMessageChanges(chatId: String): Flow<MessageChangeEvent> =
+        messageChanges.observe(chatId)
+
+    /**
+     * The rows among [ids] in this lane, oldest first; an id not returned has left it. Same lane
+     * filter as [loadNewer]. Read in chunks: SQLite caps the parameters of one statement.
+     */
+    suspend fun loadMessagesByIds(
+        chatId: String,
+        participantId: String?,
+        ids: Collection<Int>,
+        types: List<MessageType>? = null,
+        excludeTypes: List<MessageType>? = null,
+    ): List<MessageEntity> {
+        if (ids.isEmpty()) return emptyList()
+        return ids.distinct().chunked(LOAD_BY_IDS_CHUNK)
+            .flatMap { chunk -> messagesDao.loadByIds(chatId, participantId, chunk, types, excludeTypes) }
+            .sortedWith(compareBy<MessageEntity>({ it.epochTimeMs }, { it.id }))
+    }
+
     suspend fun loadAround(
         chatId: String,
         participantId: String?,
@@ -1131,6 +1170,9 @@ class AppRepository(
         private const val TAG = "AppRepository"
 
         const val PAGE_SIZE = 30
+
+        /** Below SQLite's 999-parameter cap on older Android, with room for the lane filter's own. */
+        private const val LOAD_BY_IDS_CHUNK = 500
 
         /** Default retention for `contact_identity_log`: 90 days. */
         const val IDENTITY_LOG_RETENTION_MS = 90L * 24 * 60 * 60 * 1000
