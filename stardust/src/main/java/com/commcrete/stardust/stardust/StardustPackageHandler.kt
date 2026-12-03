@@ -51,6 +51,7 @@ import com.commcrete.stardust.audio.v2.framework.PttV2Wiring
 import com.commcrete.stardust.util.DataManager
 import com.commcrete.stardust.util.FileReceiver
 import com.commcrete.stardust.util.FileReceiverV2
+import com.commcrete.stardust.util.V2HeaderDropTestSwitch
 import com.commcrete.stardust.stardust.model.StardustFileStartParserV2
 import com.commcrete.stardust.stardust.model.V2DataPacket
 import com.commcrete.stardust.stardust.model.V2HeaderData
@@ -873,7 +874,13 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
 
         when {
             data.matchesSignatureAt(1, sigV2) -> {
-                parserV2.parseHeader(mPackage)?.let { registerV2Receiver(it) }
+                parserV2.parseHeader(mPackage)?.let { hd ->
+                    if (V2HeaderDropTestSwitch.shouldDrop(hd.copyLevel)) {
+                        StardustLog.w(LogType.FILES, TAG, "test switch: V2 header copy ${hd.copyLevel} dropped")
+                        return@let
+                    }
+                    registerV2Receiver(hd)
+                }
             }
             data.matchesSignatureAt(1, sig) -> {
                 parser.parseFileStart(mPackage)?.let { registerReceiver(it) }
