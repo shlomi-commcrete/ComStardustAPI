@@ -44,4 +44,26 @@ sealed class FileSummaryExtra
 data class SharedContactSummary(
     val totalCount: Int,
     val contacts: List<FullContactData>,
+    /**
+     * The file's check-code result, taken when it arrived (ContactsFileParserUtil.checkContactsCsv).
+     * Null for a summary stored before the check existed: nothing was checked, so the app must treat
+     * it as unverified, never as valid.
+     */
+    val integrity: ContactsFileIntegrity? = null,
 ) : FileSummaryExtra()
+
+/**
+ * Whether a contacts file's data still matches the check code (`#HASH`) written into it when it was
+ * created. Persisted by name inside a message's summary; never by ordinal.
+ */
+@Serializable
+enum class ContactsFileIntegrity {
+    /** The data matches its check code. */
+    VALID,
+
+    /** The file has a check code and the data no longer matches it: edited or damaged since it was made. */
+    MISMATCH,
+
+    /** The file carries no check code (an Excel file, an older or hand-made CSV), so it cannot be verified. */
+    NO_CHECK_CODE,
+}

@@ -13,6 +13,7 @@ import com.commcrete.stardust.ble.BleManager
 import com.commcrete.stardust.request_objects.RegisterUser
 import com.commcrete.stardust.room.new_db.contact.ContactType
 import com.commcrete.stardust.room.new_db.contact.FullContactData
+import com.commcrete.stardust.room.new_db.message.ContactsFileIntegrity
 import com.commcrete.stardust.room.new_db.message.SharedContactSummary
 import com.commcrete.stardust.stardust.StardustInitConnectionHandler
 import java.io.File
@@ -56,12 +57,85 @@ object ContactsFileParserUtil {
     ): FileUtils.MediaStoreFile {
         val content = buildContactsCsvContent(contacts, creatorName)
         val finalName = ensureCsvExtension(fileName)
-        val mediaFile = createCsvInDownloads(context, finalName)
-        mediaFile.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
-            writer.write(content)
-            writer.flush()
+        return writeCsvToDownloads(context, finalName, content)
+    }
+
+    /** A contacts CSV written to Downloads: where, under which name, and how many contact rows. */
+    data class ExportedCsv(
+        val uri: Uri,
+        /** The name actually written — MediaStore adds " (1)" when the asked-for one is taken. */
+        val displayName: String,
+        /** Contact rows in the file; a contact with no callsign is left out (see [buildContactsCsvContent]). */
+        val rowCount: Int,
+    )
+
+    /**
+     * [exportContactsToCsv] for an operator-facing export: the same file, plus what a notice needs
+     * to tell the operator — the name it got and the rows it holds. On a throw nothing is left in
+     * Downloads (see [writeCsvToDownloads]). Blocking IO: call it off the main thread.
+     */
+    @Throws(IOException::class)
+    fun exportContactsToDownloads(
+        context: Context,
+        contacts: Set<FullContactData>,
+        fileName: String,
+        creatorName: String = "Contacts System",
+    ): ExportedCsv {
+        val rows = buildCsvRows(contacts)
+        val finalName = ensureCsvExtension(fileName)
+        val written = writeCsvToDownloads(context, finalName, buildCsvContent(rows, creatorName))
+        return ExportedCsv(uri = written.uri, displayName = storedName(context, written.uri) ?: finalName, rowCount = rows.size)
+    }
+
+    /**
+     * Writes [content] to Downloads as [fileName]. The MediaStore row is created pending — other
+     * apps do not list it — and published only once the whole file is written. On any failure,
+     * including an interrupt from a caller's deadline, the row (or, before Android 10, the file) is
+     * deleted and the exception rethrown: a half-written file must never sit in Downloads looking
+     * like an export. The returned stream is already closed.
+     */
+    @Throws(IOException::class)
+    private fun writeCsvToDownloads(context: Context, fileName: String, content: String): FileUtils.MediaStoreFile {
+        val mediaFile = createCsvInDownloads(context, fileName)
+        var finished = false
+        try {
+            mediaFile.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(content)
+                writer.flush()
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val publish = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                context.contentResolver.update(mediaFile.uri, publish, null, null)
+            }
+            finished = true
+        } finally {
+            if (!finished) removePartial(context, mediaFile.uri)
         }
         return mediaFile
+    }
+
+    /** Best effort: the caller is already failing with the write's own exception. */
+    private fun removePartial(context: Context, uri: Uri) {
+        try {
+            if (uri.scheme == "file") uri.path?.let { File(it).delete() }
+            else context.contentResolver.delete(uri, null, null)
+        } catch (e: Exception) {
+            // A pending row left behind is not listed by other apps, and MediaStore expires it.
+            StardustLog.w(LogType.FILES, "ContactsFileParserUtil", "Partial contacts file not removed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    /** The name MediaStore gave [uri], or null when it cannot be read back (then the asked-for name is the label). */
+    private fun storedName(context: Context, uri: Uri): String? {
+        if (uri.scheme == "file") return uri.lastPathSegment
+        return try {
+            context.contentResolver.query(uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        } catch (e: SecurityException) {
+            StardustLog.w(LogType.FILES, "ContactsFileParserUtil", "Contacts file name not read back: ${e.javaClass.simpleName}")
+            null
+        }
     }
 
     /**
@@ -87,8 +161,11 @@ object ContactsFileParserUtil {
     fun buildContactsCsvContent(
         contacts: Set<FullContactData>,
         creatorName: String = "Contacts System",
-    ): String {
-        val rows = contacts
+    ): String = buildCsvContent(buildCsvRows(contacts), creatorName)
+
+    /** The data rows, as written: a contact with no callsign is left out; sorted by callsign, then ids. */
+    private fun buildCsvRows(contacts: Set<FullContactData>): List<ContactCsvRow> =
+        contacts
             .map(::mapContactToCsvRow)
             .filter { it.name.isNotBlank() }
             .sortedWith(
@@ -97,6 +174,7 @@ object ContactsFileParserUtil {
                     .thenBy { it.deviceId.lowercase(Locale.getDefault()) }
             )
 
+    private fun buildCsvContent(rows: List<ContactCsvRow>, creatorName: String): String {
         val csvDataContent = buildCsvDataContent(rows)
         val dataHash = generateCsvHash(csvDataContent)
         val timestamp = Instant.now().toString()
@@ -232,13 +310,22 @@ object ContactsFileParserUtil {
             put(MediaStore.Downloads.DISPLAY_NAME, fileName)
             put(MediaStore.Downloads.MIME_TYPE, "text/csv")
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            // Hidden until whole; writeCsvToDownloads publishes it (or deletes it on failure).
+            put(MediaStore.Downloads.IS_PENDING, 1)
         }
 
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             ?: throw IOException("Failed to create CSV file in Downloads")
-        val out = resolver.openOutputStream(uri, "w")
-            ?: throw IOException("Failed to open CSV output stream")
+        val out = try {
+            resolver.openOutputStream(uri, "w")
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            throw e
+        } ?: run {
+            resolver.delete(uri, null, null)
+            throw IOException("Failed to open CSV output stream")
+        }
         return FileUtils.MediaStoreFile(uri, out)
     }
 
@@ -317,14 +404,45 @@ object ContactsFileParserUtil {
      * single parse: the message bubble then renders from the summary without touching
      * the file again. Blank-named rows are dropped, matching [buildContactsCsvContent].
      */
-    fun buildSharedContactSummary(file: File): SharedContactSummary =
-        parseContactsFromCsv(file).toSharedContactSummary()
+    fun buildSharedContactSummary(file: File): SharedContactSummary {
+        val content = try {
+            file.readText(Charsets.UTF_8)
+        } catch (e: IOException) {
+            // Nothing readable: no contacts, and nothing that could be verified either.
+            return SharedContactSummary(totalCount = 0, contacts = emptyList(), integrity = ContactsFileIntegrity.NO_CHECK_CODE)
+        }
+        return buildSharedContactSummary(content)
+    }
 
-    fun buildSharedContactSummary(csvContent: String): SharedContactSummary =
-        parseContactsFromCsv(csvContent).toSharedContactSummary()
+    /** The summary carries the file's check-code result, so the app can refuse it before importing anything. */
+    fun buildSharedContactSummary(csvContent: String): SharedContactSummary {
+        val contacts = parseContactsFromCsv(csvContent)
+        return SharedContactSummary(totalCount = contacts.size, contacts = contacts, integrity = checkContactsCsv(csvContent))
+    }
 
-    private fun List<FullContactData>.toSharedContactSummary(): SharedContactSummary =
-        SharedContactSummary(totalCount = size, contacts = this)
+    /**
+     * Checks a contacts file's bytes against the check code written into it ([checkContactsCsv]).
+     * Any encoding the reader accepts; an Excel workbook, being no CSV, has no check code.
+     */
+    fun checkContactsFile(bytes: ByteArray): ContactsFileIntegrity = checkContactsCsv(ContactsCsv.decode(bytes))
+
+    /**
+     * Recomputes the check code over the file's data section — every line before the first `#` metadata
+     * line, the way [buildContactsCsvContent] hashed it — and compares it with the stored `#HASH:` value.
+     * Any change to a row, its order, the header or the delimiter breaks the match: the file is refused,
+     * never repaired.
+     */
+    fun checkContactsCsv(text: String): ContactsFileIntegrity {
+        val lines = text.removePrefix(UTF8_BOM).split("\r\n", "\n", "\r")
+        val stored = lines.firstOrNull { it.trim().startsWith("#HASH:") }
+            ?.trim()?.removePrefix("#HASH:")?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return ContactsFileIntegrity.NO_CHECK_CODE
+        val firstMetadata = lines.indexOfFirst { it.trim().startsWith("#") }
+        val data = lines.subList(0, firstMetadata).joinToString("\n")
+        return if (generateCsvHash(data).equals(stored, ignoreCase = true)) ContactsFileIntegrity.VALID
+        else ContactsFileIntegrity.MISMATCH
+    }
 
     /**
      * The rows of a contacts CSV a person made — saved from a spreadsheet program, so in whatever
