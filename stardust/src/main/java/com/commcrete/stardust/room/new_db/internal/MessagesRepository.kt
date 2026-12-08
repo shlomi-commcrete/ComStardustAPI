@@ -1,6 +1,7 @@
 package com.commcrete.stardust.room.new_db.internal
 
 import com.commcrete.stardust.contacts.ContactConflictEngine
+import com.commcrete.stardust.request_objects.RegisterUser
 import com.commcrete.stardust.room.StardustStorage
 import com.commcrete.stardust.room.new_db.AppRepository
 import com.commcrete.stardust.room.new_db.chat.ChatDao
@@ -220,9 +221,17 @@ internal class MessagesRepository(
 
             withContext(Dispatchers.IO) {
                 val senderId = message.senderID.trim().lowercase()
-                val peerId =
-                    if (RegisteredUserUtils.isRegisteredUser(senderId)) message.receiverID
-                    else senderId
+                val peerId = messagePeer(senderId, message.receiverID, RegisteredUserUtils.currentUserFlow.value)
+                    ?: run {
+                        // From the operator's App ID to itself: no other party, and never a contact for
+                        // the operator's own App ID. Kept only when the caller named the chat.
+                        val namedChat = message.chatId?.takeIf { it.isNotBlank() }
+                        if (namedChat == null) {
+                            StardustLog.w(LogType.STORAGE, TAG, "Message from self to self with no chat: not saved")
+                            return@withContext null
+                        }
+                        return@withContext messagesDao.addMessage(message.copy(chatId = normalizeId(namedChat)))
+                    }
 
                 val contactId = ensureContactExistsByUserId(peerId) ?: return@withContext null
                 val chatId = message.chatId?.takeIf { it.isNotBlank() }
@@ -242,6 +251,13 @@ internal class MessagesRepository(
 
         caches.getContactId(normalizedId)?.let { return it }
         contactsDao.findContactIdByMainCommunicationId(normalizedId)?.let { return it }
+
+        // Never a contact — and so never a chat — for the operator's own App ID (designer, 8 Dec).
+        // messagePeer already keeps it out; this is the last guard before anything is written.
+        if (normalizedId == normalizeIdOrNull(RegisteredUserUtils.currentUserFlow.value?.appId)) {
+            StardustLog.w(LogType.STORAGE, TAG, "No contact for the operator's own App ID")
+            return null
+        }
 
         FullContactData.createUserContact(name = freeAutoName(id), image = null, userId = normalizedId)
             ?.let { insertContactWithChat(it) }
@@ -977,5 +993,27 @@ internal class MessagesRepository(
 
         /** Suffixes tried for an auto-created callsign before giving up — see freeAutoName. */
         private const val MAX_AUTO_NAME_TRIES = 20
+    }
+}
+
+/**
+ * The other party of a message for the operator [self]: whichever end is not them. Between the
+ * operator's radio and the operator — the radio answering a location request for itself — it is the
+ * radio, so the message belongs to the device's chat and never makes a contact for the operator's
+ * own App ID (designer, 8 Dec). Null for the operator's App ID to itself.
+ */
+internal fun messagePeer(senderId: String, receiverId: String, self: RegisterUser?): String? {
+    val sender = normalizeId(senderId)
+    val receiver = normalizeId(receiverId)
+    val appId = normalizeIdOrNull(self?.appId)
+    val deviceId = normalizeIdOrNull(self?.deviceId)
+    fun mine(id: String) = id.isNotEmpty() && (id == appId || id == deviceId)
+    return when {
+        !mine(sender) -> sender
+        !mine(receiver) -> receiver
+        // Both ends are the operator: the radio's end.
+        sender != appId -> sender
+        receiver != appId -> receiver
+        else -> null
     }
 }
