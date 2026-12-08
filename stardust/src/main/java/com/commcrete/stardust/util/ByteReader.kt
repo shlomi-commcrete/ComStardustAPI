@@ -64,6 +64,14 @@ class ByteReader(private val bytes: ByteArray, var offset: Int = 0) {
         return sb.toString()
     }
 
-    /** UTF-8 string decoded from [n] bytes. */
-    fun utf8(n: Int): String = bytes(n).toString(Charsets.UTF_8)
+    /**
+     * UTF-8 string from a fixed-width [n]-byte field, ending at the first NUL as a C string does.
+     * The radio pads model and serial with NULs; kept, they travel into QR codes and contact files.
+     * All [n] bytes are consumed either way.
+     */
+    fun utf8(n: Int): String {
+        val field = bytes(n)
+        val end = field.indexOf(0).let { if (it < 0) field.size else it }
+        return String(field, 0, end, Charsets.UTF_8)
+    }
 }
