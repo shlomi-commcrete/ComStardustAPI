@@ -350,7 +350,10 @@ object ContactsFileParserUtil {
             displayName = selectedUser.name,
             _deviceId = selectedUser.deviceId,
             _appId = selectedUser.id
-        )
+        ).apply {
+            // The file row's device is the one the operator is linked to ("" when the row has none).
+            linkedDeviceId = selectedUser.deviceId
+        }
         SharedPreferencesUtil.setAppUser(newUser)
 
         return true

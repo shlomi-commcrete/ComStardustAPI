@@ -1041,6 +1041,8 @@ object DataManager : StardustAPI, PttInterface {
         checkInitialized()
         disconnectFromDevice(disconnectByForce = true)
         getClientConnection().removeBittelBond()
+        // The connected radio overrode the linked device only while paired.
+        RegisteredUserUtils.restoreLinkedDevice()
     }
 
     /**

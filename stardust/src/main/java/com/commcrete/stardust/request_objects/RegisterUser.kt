@@ -33,6 +33,20 @@ class RegisterUser (
      */
     var iconKey: String? = null
 
+    /**
+     * The Device ID of the operator's own device contact: the device they are linked to, which the
+     * identity shows. [deviceId] is where sends go — the connected radio while paired, this one
+     * otherwise ([com.commcrete.stardust.util.RegisteredUserUtils.restoreLinkedDevice] puts it back
+     * on unpair). A link-up never
+     * writes this.
+     *
+     * Null = not set on this instance: [com.commcrete.stardust.util.SharedPreferencesUtil.setAppUser]
+     * carries the saved value over, as for [iconKey], and a registration written before this
+     * existed reads as null and keeps the old behaviour. "" = linked to no device.
+     */
+    var linkedDeviceId: String? = null
+        set(value) { field = value?.let { normalizeId(it) } }
+
     /*
      * Own-id history, so a message keeps its sender after the operator changes App ID or radio.
      * Maintained by SharedPreferencesUtil.setAppUser (takeHistoryFrom) — don't set directly.

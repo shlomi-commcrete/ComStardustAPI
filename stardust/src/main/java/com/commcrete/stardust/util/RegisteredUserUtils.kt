@@ -65,6 +65,29 @@ object RegisteredUserUtils {
     fun wasRegisteredUser(id: String, atMs: Long): Boolean = selfIdentity().wasMine(id, atMs)
 
     /**
+     * The Device ID of the operator's own device contact — the device the identity shows — or null
+     * when linked to none, or when the registration predates linking.
+     */
+    fun linkedDeviceId(): String? = normalizeIdOrNull(currentUserFlow.value?.linkedDeviceId)
+
+    /**
+     * After an unpair: the connected radio stood in for the linked device only while paired, so the
+     * registration's Device ID goes back to the linked one (none when unlinked). Nothing changes for
+     * a registration written before linking existed.
+     */
+    internal fun restoreLinkedDevice() {
+        val user = currentUserFlow.value ?: return
+        deviceIdAfterUnpair(user) ?: return
+        SharedPreferencesUtil.updateAppUser { current ->
+            // Decided again under the lock: the registration may have changed since the read above.
+            val target = deviceIdAfterUnpair(current) ?: return@updateAppUser current
+            // linkedDeviceId and iconKey are carried over by setAppUser.
+            RegisterUser(displayName = current.displayName, _appId = current.appId, _deviceId = target.ifEmpty { null })
+        }
+        StardustLog.i(LogType.STORAGE, TAG, "Unpaired: Device ID back to the linked device")
+    }
+
+    /**
      * A stored contact that holds the connected radio's Device ID, as found at link-up. [newRadio]:
      * this radio's Device ID differs from the one the user had saved before this link-up — the first
      * link to it, over BLE or USB. The host warns only then, not on every reconnect or restart.
@@ -97,6 +120,11 @@ object RegisteredUserUtils {
             radio.equals(newRadioId, ignoreCase = true)
         }
         radioCheckScope.launch {
+            // The operator's own device contact holds its ID by design: nothing to warn about.
+            if (isLinkedDevice(radio, currentUserFlow.value)) {
+                _radioHeldByContact.value = null
+                return@launch
+            }
             val roster = runCatching { DataManager.getAppRepo().getAllContactDrafts() }.getOrElse {
                 // Class only: a SQLite message can quote a callsign or id. No answer is not "no holder":
                 // the previous value stands until the next link-up asks again.
@@ -107,6 +135,22 @@ object RegisteredUserUtils {
             if (holder != null) StardustLog.w(LogType.STORAGE, TAG, "Radio Device ID held by a contact")
             _radioHeldByContact.value = holder?.let { RadioHeldByContact(it.name, radio, newRadio) }
         }
+    }
+
+    /**
+     * The Device ID an unpair leaves on [user]: the linked device's, "" for none, or null for no
+     * change — already there, or a registration from before linking (no [RegisterUser.linkedDeviceId]).
+     */
+    internal fun deviceIdAfterUnpair(user: RegisterUser): String? {
+        val linked = user.linkedDeviceId ?: return null
+        val target = normalizeIdOrNull(linked).orEmpty()
+        return target.takeIf { it != normalizeIdOrNull(user.deviceId).orEmpty() }
+    }
+
+    /** Whether [radio] is the device [user] is linked to — their own device contact's ID. */
+    internal fun isLinkedDevice(radio: String, user: RegisterUser?): Boolean {
+        val linked = normalizeIdOrNull(user?.linkedDeviceId) ?: return false
+        return normalizeIdOrNull(radio) == linked
     }
 
     suspend fun logout(): Boolean = withContext(Dispatchers.IO) {

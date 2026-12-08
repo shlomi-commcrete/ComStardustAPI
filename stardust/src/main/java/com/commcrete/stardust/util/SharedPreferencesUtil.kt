@@ -337,6 +337,10 @@ object SharedPreferencesUtil {
         if (appUser.iconKey == null) {
             appUser.iconKey = getAppUser()?.iconKey
         }
+        // Same again: the link-up writers rebuild the user from ids alone and must never drop the link.
+        if (appUser.linkedDeviceId == null) {
+            appUser.linkedDeviceId = getAppUser()?.linkedDeviceId
+        }
         val previous = RegisteredUserUtils.currentUserFlow.value
         // The own-id history lives only here, so every write keeps it — see takeHistoryFrom.
         appUser.takeHistoryFrom(previous, System.currentTimeMillis())
