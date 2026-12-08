@@ -46,6 +46,16 @@ class LinkedDeviceTest {
     }
 
     @Test
+    fun `the operator's other radios are theirs by name - no warning for them`() {
+        assertTrue(RegisteredUserUtils.isOwnDeviceName("Olga Sahara_DEVICE", "Olga Sahara"))
+        assertTrue(RegisteredUserUtils.isOwnDeviceName("olga sahara_device (2)", " Olga Sahara "))
+        assertFalse(RegisteredUserUtils.isOwnDeviceName("Olga Sahara", "Olga Sahara"))
+        assertFalse(RegisteredUserUtils.isOwnDeviceName("Olga Sahara_DEVICE x", "Olga Sahara"))
+        assertFalse(RegisteredUserUtils.isOwnDeviceName("Olga Bittel", "Olga Sahara"))
+        assertFalse(RegisteredUserUtils.isOwnDeviceName("_DEVICE", ""))
+    }
+
+    @Test
     fun `the linked Device ID is stored normalised`() {
         assertEquals("0000032b", user(device = null, linked = " 0000032B ").linkedDeviceId)
     }

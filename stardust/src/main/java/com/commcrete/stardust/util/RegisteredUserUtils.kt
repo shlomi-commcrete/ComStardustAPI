@@ -131,7 +131,10 @@ object RegisteredUserUtils {
                 StardustLog.w(LogType.STORAGE, TAG, "Radio holder check failed: ${it.javaClass.simpleName}")
                 return@launch
             }
+            val callsign = currentUserFlow.value?.displayName.orEmpty()
             val holder = roster.firstOrNull { it.type != ContactType.GROUP && it.deviceId.equals(radio, ignoreCase = true) }
+                // Another radio of the operator's own: its contact is theirs by name (designer, 8 Dec).
+                ?.takeUnless { it.type == ContactType.DEVICE && isOwnDeviceName(it.name, callsign) }
             if (holder != null) StardustLog.w(LogType.STORAGE, TAG, "Radio Device ID held by a contact")
             _radioHeldByContact.value = holder?.let { RadioHeldByContact(it.name, radio, newRadio) }
         }
@@ -146,6 +149,23 @@ object RegisteredUserUtils {
         val target = normalizeIdOrNull(linked).orEmpty()
         return target.takeIf { it != normalizeIdOrNull(user.deviceId).orEmpty() }
     }
+
+    /**
+     * Whether [name] is one of the operator's own device contacts' names: `<callsign>_DEVICE`, or with
+     * the " (n)" a taken name gets. The host names them so (OwnDeviceContact.ownDeviceName); keep the
+     * two in step. Compared ignoring case, as callsigns are.
+     */
+    internal fun isOwnDeviceName(name: String, callsign: String): Boolean {
+        val own = callsign.trim().takeIf { it.isNotEmpty() }?.plus(OWN_DEVICE_SUFFIX) ?: return false
+        val trimmed = name.trim()
+        if (!trimmed.startsWith(own, ignoreCase = true)) return false
+        val rest = trimmed.substring(own.length)
+        return rest.isEmpty() || OWN_DEVICE_NUMBER.matches(rest)
+    }
+
+    /** The host's DEVICE_SUFFIX: `<callsign>_DEVICE` is the operator's own device contact. */
+    private const val OWN_DEVICE_SUFFIX = "_DEVICE"
+    private val OWN_DEVICE_NUMBER = Regex("""^ \(\d+\)$""")
 
     /** Whether [radio] is the device [user] is linked to — their own device contact's ID. */
     internal fun isLinkedDevice(radio: String, user: RegisterUser?): Boolean {
