@@ -92,6 +92,36 @@ class ContactsFileIntegrityTest {
     }
 
     @Test
+    fun `missing values stay in their own columns`() {
+        val gaps = listOf(
+            listOf("", "804c003a", "Device only", "device", "Vehicle", "", ""),   // no App ID
+            listOf("00000002", "", "Group", "group", "Group", "", ""),           // no Device ID, no model/serial
+            listOf("11000012", "", "No radio", "app", "User", "", "000173"),     // gap before a value
+            listOf("", "", "Name only", "", "", "", ""),
+        )
+        val bytes = ByteArrayOutputStream().also { ContactsXlsx.write(it, headers, gaps, "Contacts System", Instant.EPOCH) }.toByteArray()
+
+        // Every cell is written, blank ones too, so a reader that counts cells instead of
+        // reading their addresses still finds each value under its header.
+        val sheetXml = java.util.zip.ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
+            generateSequence { zip.nextEntry }.first { it.name == "xl/worksheets/sheet1.xml" }
+            zip.readBytes().toString(Charsets.UTF_8)
+        }
+        Regex("<row [^>]*>(.*?)</row>").findAll(sheetXml).forEach { row ->
+            assertEquals(headers.size, Regex("<c r=\"[A-G]\\d+\"").findAll(row.groupValues[1]).count())
+        }
+
+        XSSFWorkbook(ByteArrayInputStream(bytes)).use { wb ->
+            val sheet = wb.getSheet("Sheet1")
+            gaps.forEachIndexed { r, expected ->
+                val row = sheet.getRow(r + 1)
+                assertEquals(expected, headers.indices.map { row.getCell(it).stringCellValue })
+            }
+        }
+        assertEquals(ContactsFileIntegrity.VALID, ContactsFileParserUtil.checkContactsFile(bytes))
+    }
+
+    @Test
     fun `a workbook with no code cannot be verified`() {
         val bare = workbook {
             it.properties.coreProperties.setCategory("")
