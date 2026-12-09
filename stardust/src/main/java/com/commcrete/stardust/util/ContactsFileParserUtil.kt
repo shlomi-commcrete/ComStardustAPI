@@ -26,6 +26,14 @@ object ContactsFileParserUtil {
 
     private const val CSV_NEWLINE = "\r\n"
     private const val UTF8_BOM = "﻿"
+    private const val CSV_MIME_TYPE = "text/csv"
+
+    /**
+     * The columns of both file kinds, in order. Model/Serial come after the legacy columns, so a
+     * positional reader of the old format still sees ID..Image where it expects them.
+     * Must match [ContactCsvRow.values].
+     */
+    private val CONTACT_HEADERS = listOf("ID", "Device_ID", "Name", "Type", "Image", "Model", "Serial")
 
     private data class ContactCsvRow(
         val id: String,
@@ -35,7 +43,10 @@ object ContactsFileParserUtil {
         val image: String,
         val model: String,
         val serial: String,
-    )
+    ) {
+        /** In [CONTACT_HEADERS] order. */
+        fun values(): List<String> = listOf(id, deviceId, name, type, image, model, serial)
+    }
 
     /**
      * Exports contacts to a CSV file matching the legacy TS format:
@@ -56,23 +67,29 @@ object ContactsFileParserUtil {
         creatorName: String = "Contacts System",
     ): FileUtils.MediaStoreFile {
         val content = buildContactsCsvContent(contacts, creatorName)
-        val finalName = ensureCsvExtension(fileName)
-        return writeCsvToDownloads(context, finalName, content)
+        val finalName = ensureExtension(fileName, ".csv")
+        return writeToDownloads(context, finalName, CSV_MIME_TYPE) { out ->
+            out.bufferedWriter(Charsets.UTF_8).use { writer ->
+                writer.write(content)
+                writer.flush()
+            }
+        }
     }
 
-    /** A contacts CSV written to Downloads: where, under which name, and how many contact rows. */
-    data class ExportedCsv(
+    /** A contacts file written to Downloads: where, under which name, and how many contact rows. */
+    data class ExportedContactsFile(
         val uri: Uri,
         /** The name actually written — MediaStore adds " (1)" when the asked-for one is taken. */
         val displayName: String,
-        /** Contact rows in the file; a contact with no callsign is left out (see [buildContactsCsvContent]). */
+        /** Contact rows in the file; a contact with no callsign is left out (see [buildCsvRows]). */
         val rowCount: Int,
     )
 
     /**
-     * [exportContactsToCsv] for an operator-facing export: the same file, plus what a notice needs
-     * to tell the operator — the name it got and the rows it holds. On a throw nothing is left in
-     * Downloads (see [writeCsvToDownloads]). Blocking IO: call it off the main thread.
+     * The operator-facing export: a protected `.xlsx` workbook in the legacy tool's layout
+     * ([ContactsXlsx]), with its check code, plus what a notice needs to tell the operator — the name
+     * it got and the rows it holds. Same rows, order and filter as the CSV. On a throw nothing is left
+     * in Downloads (see [writeToDownloads]). Blocking IO: call it off the main thread.
      */
     @Throws(IOException::class)
     fun exportContactsToDownloads(
@@ -80,29 +97,33 @@ object ContactsFileParserUtil {
         contacts: Set<FullContactData>,
         fileName: String,
         creatorName: String = "Contacts System",
-    ): ExportedCsv {
+    ): ExportedContactsFile {
         val rows = buildCsvRows(contacts)
-        val finalName = ensureCsvExtension(fileName)
-        val written = writeCsvToDownloads(context, finalName, buildCsvContent(rows, creatorName))
-        return ExportedCsv(uri = written.uri, displayName = storedName(context, written.uri) ?: finalName, rowCount = rows.size)
+        val finalName = ensureExtension(fileName, ".xlsx")
+        val written = writeToDownloads(context, finalName, ContactsXlsx.MIME_TYPE) { out ->
+            out.use { ContactsXlsx.write(it, CONTACT_HEADERS, rows.map(ContactCsvRow::values), creatorName, Instant.now()) }
+        }
+        return ExportedContactsFile(uri = written.uri, displayName = storedName(context, written.uri) ?: finalName, rowCount = rows.size)
     }
 
     /**
-     * Writes [content] to Downloads as [fileName]. The MediaStore row is created pending — other
-     * apps do not list it — and published only once the whole file is written. On any failure,
-     * including an interrupt from a caller's deadline, the row (or, before Android 10, the file) is
-     * deleted and the exception rethrown: a half-written file must never sit in Downloads looking
-     * like an export. The returned stream is already closed.
+     * Writes a file to Downloads as [fileName] through [write], which must close the stream. The
+     * MediaStore row is created pending — other apps do not list it — and published only once the
+     * whole file is written. On any failure, including an interrupt from a caller's deadline, the row
+     * (or, before Android 10, the file) is deleted and the exception rethrown: a half-written file must
+     * never sit in Downloads looking like an export. The returned stream is already closed.
      */
     @Throws(IOException::class)
-    private fun writeCsvToDownloads(context: Context, fileName: String, content: String): FileUtils.MediaStoreFile {
-        val mediaFile = createCsvInDownloads(context, fileName)
+    private fun writeToDownloads(
+        context: Context,
+        fileName: String,
+        mimeType: String,
+        write: (java.io.OutputStream) -> Unit,
+    ): FileUtils.MediaStoreFile {
+        val mediaFile = createInDownloads(context, fileName, mimeType)
         var finished = false
         try {
-            mediaFile.outputStream.bufferedWriter(Charsets.UTF_8).use { writer ->
-                writer.write(content)
-                writer.flush()
-            }
+            write(mediaFile.outputStream)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val publish = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
                 context.contentResolver.update(mediaFile.uri, publish, null, null)
@@ -228,27 +249,14 @@ object ContactsFileParserUtil {
     }
 
     private fun buildCsvDataContent(rows: List<ContactCsvRow>): String {
-        // Model/Serial are appended after the legacy columns, so a positional
-        // reader of the old format still sees ID..Image where it expects them.
-        val headers = listOf("ID", "Device_ID", "Name", "Type", "Image", "Model", "Serial")
         val textFields = setOf("ID", "Device_ID", "Serial")
 
         val body = rows.map { row ->
-            headers.joinToString(",") { header ->
-                val value = when (header) {
-                    "ID" -> row.id
-                    "Device_ID" -> row.deviceId
-                    "Name" -> row.name
-                    "Type" -> row.type
-                    "Image" -> row.image
-                    "Model" -> row.model
-                    "Serial" -> row.serial
-                    else -> ""
-                }
+            row.values().zip(CONTACT_HEADERS).joinToString(",") { (value, header) ->
                 encodeCsvValue(value, forceExcelText = textFields.contains(header))
             }
         }
-        return listOf(headers.joinToString(","))
+        return listOf(CONTACT_HEADERS.joinToString(","))
             .plus(body)
             .joinToString(CSV_NEWLINE)
     }
@@ -259,11 +267,17 @@ object ContactsFileParserUtil {
         return if (mustQuote) "\"${value.replace("\"", "\"\"")}\"" else value
     }
 
-    /** Matches the simple JS hashing logic used by the source TS app. */
-    private fun generateCsvHash(csvDataContent: String): String {
-        val normalized = csvDataContent.replace(CSV_NEWLINE, "\n").trim()
+    /** The CSV check code: [jsStringHash] of the data section with LF line ends, trimmed. */
+    private fun generateCsvHash(csvDataContent: String): String =
+        jsStringHash(csvDataContent.replace(CSV_NEWLINE, "\n").trim())
+
+    /**
+     * The source TS app's string hash, used by both file kinds: `hash = ((hash << 5) - hash) + charCode`
+     * in 32 bits over UTF-16 units, then `Math.abs(hash).toString(36)`.
+     */
+    internal fun jsStringHash(text: String): String {
         var hash = 0
-        normalized.forEach { ch ->
+        text.forEach { ch ->
             hash = (hash shl 5) - hash + ch.code
         }
         val positive = kotlin.math.abs(hash.toLong())
@@ -291,32 +305,32 @@ object ContactsFileParserUtil {
         }
     }
 
-    private fun ensureCsvExtension(fileName: String): String =
-        if (fileName.lowercase(Locale.getDefault()).endsWith(".csv")) fileName else "$fileName.csv"
+    private fun ensureExtension(fileName: String, extension: String): String =
+        if (fileName.lowercase(Locale.ROOT).endsWith(extension)) fileName else "$fileName$extension"
 
     @Throws(IOException::class)
-    private fun createCsvInDownloads(context: Context, fileName: String): FileUtils.MediaStoreFile {
+    private fun createInDownloads(context: Context, fileName: String, mimeType: String): FileUtils.MediaStoreFile {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            createCsvMediaStore(context, fileName)
+            createInMediaStore(context, fileName, mimeType)
         } else {
-            createCsvLegacy(fileName)
+            createLegacy(fileName)
         }
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
     @Throws(IOException::class)
-    private fun createCsvMediaStore(context: Context, fileName: String): FileUtils.MediaStoreFile {
+    private fun createInMediaStore(context: Context, fileName: String, mimeType: String): FileUtils.MediaStoreFile {
         val values = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-            put(MediaStore.Downloads.MIME_TYPE, "text/csv")
+            put(MediaStore.Downloads.MIME_TYPE, mimeType)
             put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-            // Hidden until whole; writeCsvToDownloads publishes it (or deletes it on failure).
+            // Hidden until whole; writeToDownloads publishes it (or deletes it on failure).
             put(MediaStore.Downloads.IS_PENDING, 1)
         }
 
         val resolver = context.contentResolver
         val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: throw IOException("Failed to create CSV file in Downloads")
+            ?: throw IOException("Failed to create contacts file in Downloads")
         val out = try {
             resolver.openOutputStream(uri, "w")
         } catch (e: Exception) {
@@ -324,13 +338,13 @@ object ContactsFileParserUtil {
             throw e
         } ?: run {
             resolver.delete(uri, null, null)
-            throw IOException("Failed to open CSV output stream")
+            throw IOException("Failed to open contacts file output stream")
         }
         return FileUtils.MediaStoreFile(uri, out)
     }
 
     @Throws(IOException::class)
-    private fun createCsvLegacy(fileName: String): FileUtils.MediaStoreFile {
+    private fun createLegacy(fileName: String): FileUtils.MediaStoreFile {
         val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
         if (!downloadsDir.exists()) downloadsDir.mkdirs()
         val file = File(downloadsDir, fileName)
@@ -424,10 +438,14 @@ object ContactsFileParserUtil {
     }
 
     /**
-     * Checks a contacts file's bytes against the check code written into it ([checkContactsCsv]).
-     * Any encoding the reader accepts; an Excel workbook, being no CSV, has no check code.
+     * Checks a contacts file's bytes against the check code written into it: a workbook by its
+     * document-properties code ([ContactsXlsx.check]; an `.xls` has none), anything else as a CSV in
+     * any encoding the reader accepts ([checkContactsCsv]). The kind comes from the bytes, as in
+     * [FolderReader]'s reader, so a file is checked as what it will be read as.
      */
-    fun checkContactsFile(bytes: ByteArray): ContactsFileIntegrity = checkContactsCsv(ContactsCsv.decode(bytes))
+    fun checkContactsFile(bytes: ByteArray): ContactsFileIntegrity =
+        if (ContactsCsv.looksLikeWorkbook(bytes)) ContactsXlsx.check(bytes)
+        else checkContactsCsv(ContactsCsv.decode(bytes))
 
     /**
      * Recomputes the check code over the file's data section — every line before the first `#` metadata

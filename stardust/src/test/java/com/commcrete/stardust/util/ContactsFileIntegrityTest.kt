@@ -2,8 +2,12 @@ package com.commcrete.stardust.util
 
 import com.commcrete.stardust.room.new_db.contact.FullContactData
 import com.commcrete.stardust.room.new_db.message.ContactsFileIntegrity
+import org.apache.poi.xssf.usermodel.XSSFWorkbook
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.time.Instant
 
 class ContactsFileIntegrityTest {
 
@@ -44,10 +48,56 @@ class ContactsFileIntegrityTest {
     }
 
     @Test
-    fun `an excel workbook is no csv and has no check code`() {
-        // A .xlsx is a zip: it starts with PK and is not text.
+    fun `a workbook that does not open cannot be verified`() {
+        // Starts like a zip (PK) but is none.
         val zip = byteArrayOf(0x50, 0x4B, 0x03, 0x04) + ByteArray(64) { it.toByte() }
         assertEquals(ContactsFileIntegrity.NO_CHECK_CODE, ContactsFileParserUtil.checkContactsFile(zip))
+    }
+
+    private val headers = listOf("ID", "Device_ID", "Name", "Type", "Image", "Model", "Serial")
+    private val rows = listOf(
+        listOf("0000037E", "0000032A", "Alpha \"A\" אלפא", "app", "User", "BT 100", "000308"),
+        listOf("00000002", "", "Group", "group", "Group", "", ""),
+    )
+
+    private fun workbook(edit: (XSSFWorkbook) -> Unit = {}): ByteArray {
+        val written = ByteArrayOutputStream().also { ContactsXlsx.write(it, headers, rows, "Contacts System", Instant.EPOCH) }.toByteArray()
+        return XSSFWorkbook(ByteArrayInputStream(written)).use { wb ->
+            edit(wb)
+            ByteArrayOutputStream().also { wb.write(it) }.toByteArray()
+        }
+    }
+
+    @Test
+    fun `the legacy tool's hash is JSON of the rows`() {
+        // Computed with the tool's JS: JSON.stringify(rows) then ((h << 5) - h) + charCode, abs, base 36.
+        assertEquals("14guyv", ContactsXlsx.dataHash(listOf("ID", "Name"), listOf(listOf("00000002", "Group"))))
+    }
+
+    @Test
+    fun `a workbook the SDK wrote passes`() {
+        assertEquals(ContactsFileIntegrity.VALID, ContactsFileParserUtil.checkContactsFile(workbook()))
+    }
+
+    @Test
+    fun `an edited cell breaks the match`() {
+        val edited = workbook { it.getSheet("Sheet1").getRow(1).getCell(2).setCellValue("Alfa") }
+        assertEquals(ContactsFileIntegrity.MISMATCH, ContactsFileParserUtil.checkContactsFile(edited))
+    }
+
+    @Test
+    fun `the Verification sheet's code is used when the property is gone`() {
+        val noProperty = workbook { it.properties.coreProperties.setCategory("") }
+        assertEquals(ContactsFileIntegrity.VALID, ContactsFileParserUtil.checkContactsFile(noProperty))
+    }
+
+    @Test
+    fun `a workbook with no code cannot be verified`() {
+        val bare = workbook {
+            it.properties.coreProperties.setCategory("")
+            it.removeSheetAt(it.getSheetIndex("Verification"))
+        }
+        assertEquals(ContactsFileIntegrity.NO_CHECK_CODE, ContactsFileParserUtil.checkContactsFile(bare))
     }
 
     @Test
