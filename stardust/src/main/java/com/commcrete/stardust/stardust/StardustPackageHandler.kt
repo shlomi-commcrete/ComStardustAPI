@@ -706,7 +706,12 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
             // Receivers from OTHER transports (other users) are unaffected.
             val previousKey = activeTransferByTransport.put(transportKey, transferKey)
             if (previousKey != null && previousKey != transferKey) {
-                fileReceivers.remove(previousKey)?.dispose()
+                // Settled from what arrived before it goes: its last packages may be lost, and
+                // nothing else would report it — see settleOnReplace.
+                fileReceivers.remove(previousKey)?.let {
+                    it.settleOnReplace()
+                    it.dispose()
+                }
             }
             fileReceivers[transferKey] = receiver
             // A start no file can be built from still replaces the previous transfer (the sender
@@ -779,7 +784,12 @@ internal class StardustPackageHandler(private var clientConnection: ClientConnec
             val previousKey = activeTransferByTransportV2.put(transportKey, transferKey)
             if (previousKey != null && previousKey != transferKey) {
                 headerlessV2.remove(previousKey)
-                fileReceiversV2.remove(previousKey)?.dispose()
+                // Settled from what arrived before it goes: its last packets may be lost, and
+                // nothing else would report it — see settleOnReplace.
+                fileReceiversV2.remove(previousKey)?.let {
+                    it.settleOnReplace()
+                    it.dispose()
+                }
             }
             fileReceiversV2[transferKey] = receiver
             return receiver

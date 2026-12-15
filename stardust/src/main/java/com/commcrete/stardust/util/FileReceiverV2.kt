@@ -149,6 +149,29 @@ class FileReceiverV2(
         }
     }
 
+    /**
+     * The same sender started another transfer on this transport, so no further packet of
+     * this one will come: settle it from what arrived, by the timeout's rule ([checkData]) —
+     * RECEIVED if it can be built, otherwise a MISSING failure that stays in the conversation,
+     * even when the new transfer is the same file sent again. Either way the host hears;
+     * dropped without an outcome, its progress bar stayed in flight for good.
+     *
+     * On [lane], before the caller's [dispose], which the FIFO lane runs after it.
+     */
+    fun settleOnReplace() {
+        lane.launch {
+            // Settled already: its outcome is recorded and the host has it.
+            if (isDisposed) return@launch
+            gapTimer?.cancel()
+            checkData(FileFailure.MISSING)
+        }
+    }
+
+    /**
+     * Drops this receiver without recording an outcome — call [settleOnReplace] or
+     * [failOnDisconnect] first, or the host keeps showing the transfer in flight. A row still
+     * in flight is deleted.
+     */
     fun dispose() {
         lane.launch {
             val settled = outcome.get() != Outcome.NONE

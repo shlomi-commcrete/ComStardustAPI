@@ -280,19 +280,16 @@ class FileReceiver(
     }
 
     /**
-     * Drops this receiver without recording an outcome. Used when the same sender
-     * restarts a transfer on this transport: the retry replaces this one, and it is the
-     * retry's outcome that belongs in the conversation. Use [failOnDisconnect] when the
-     * transfer is genuinely lost.
+     * Drops this receiver without recording an outcome. Call [settleOnReplace] or
+     * [failOnDisconnect] first: on its own, the host never hears of the transfer again and
+     * keeps showing it in flight.
      *
-     * The in-flight row goes with it. An abandoned attempt is not history — leaving it
-     * would put a second, permanently-arriving bubble above the retry that supersedes it.
-     * The delete is guarded on the row still being in flight, so it cannot touch a
-     * transfer that settled in the meantime.
+     * A row still in flight goes with it. The delete is guarded on the row still being in
+     * flight, so it cannot touch a transfer that settled in the meantime.
      *
-     * Queued on [lane] behind anything already asked of this receiver — a [failOnDisconnect]
-     * just before it settles first, from the packages, and only then are they dropped. A
-     * transfer that settled is not abandoned, so its row is left alone.
+     * Queued on [lane] behind anything already asked of this receiver — a settle just before
+     * it runs first, from the packages, and only then are they dropped. A transfer that
+     * settled is not abandoned, so its row is left alone.
      */
     fun dispose() {
         lane.launch {
@@ -479,6 +476,24 @@ class FileReceiver(
             }
             gapTimer?.cancel()
             checkData(FileFailure.DISCONNECTED)
+        }
+    }
+
+    /**
+     * The same sender started another transfer on this transport, so no further package of
+     * this one will come: settle it from what arrived, by the timeout's rule ([checkData]) —
+     * RECEIVED if it can be built, otherwise a MISSING failure that stays in the conversation,
+     * even when the new transfer is the same file sent again. Either way the host hears;
+     * dropped without an outcome, its progress bar stayed in flight for good.
+     *
+     * On [lane], before the caller's [dispose] — FIFO, as for [failOnDisconnect].
+     */
+    fun settleOnReplace() {
+        lane.launch {
+            // Settled already: its outcome is recorded and the host has it.
+            if (isDisposed) return@launch
+            gapTimer?.cancel()
+            checkData(FileFailure.MISSING)
         }
     }
 
